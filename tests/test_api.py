@@ -1,5 +1,6 @@
-from tests.conftest import cadastrar_e_logar, auth_header
+import pytest
 
+from tests.conftest import auth_header, cadastrar_e_logar
 
 # ---------------------------------------------------------------------------
 # Usuários / autenticação
@@ -77,14 +78,27 @@ def test_listar_anuncios_e_publico(client):
 # Fluxo completo de escrow com Pix simulado
 # ---------------------------------------------------------------------------
 
-def _publicar_produto(client, token_vendedor, valor=250.0):
+def _publicar_produto(client, token_vendedor, valor=250.0, estoque=1):
     res = client.post(
         "/projetos/",
-        json={"titulo": "Curso de Python", "valor": valor, "categoria": "software", "conteudo_digital": "link-curso-secreto"},
+        json={"titulo": "Curso de Python", "valor": valor, "categoria": "software",
+              "conteudo_digital": "link-curso-secreto", "estoque": estoque},
         headers=auth_header(token_vendedor),
     )
     assert res.status_code == 200, res.text
     return res.json()["id"]
+
+
+def _checkout(client, projeto_id, token):
+    res = client.post(f"/projetos/{projeto_id}/checkout/pix/", headers=auth_header(token))
+    assert res.status_code == 200, res.text
+    return res.json()["pedido_id"]
+
+
+def _pagar(client, pedido_id, token):
+    res = client.post(f"/pedidos/{pedido_id}/pix/confirmar", headers=auth_header(token))
+    assert res.status_code == 200, res.text
+    return res.json()["codigo_verificacao"]
 
 
 def test_fluxo_completo_pix_ate_liberacao(client):
@@ -93,49 +107,43 @@ def test_fluxo_completo_pix_ate_liberacao(client):
 
     projeto_id = _publicar_produto(client, token_vendedor)
 
-    # 1. Checkout Pix
+    # 1. Checkout Pix: cria um PEDIDO para o anúncio
     res = client.post(f"/projetos/{projeto_id}/checkout/pix/", headers=auth_header(token_comprador))
     assert res.status_code == 200, res.text
     cobranca = res.json()
     assert cobranca["status"] == "aguardando_pagamento"
+    assert cobranca["projeto_id"] == projeto_id
+    assert cobranca["valor"] == 250.0 and cobranca["valor_centavos"] == 25000
     assert cobranca["pix_copia_cola"]
     assert cobranca["qr_code_base64"]  # imagem do QR em base64
+    pedido_id = cobranca["pedido_id"]
 
-    # Produto some da vitrine pública enquanto aguarda pagamento
-    abertos = [p["titulo"] for p in client.get("/projetos/").json()]
-    # (a rota pública lista todos os status; quem filtra "aberto" é o frontend,
-    # então aqui só garantimos que o status mudou de verdade)
-    projeto_atual = next(p for p in client.get("/projetos/").json() if p["id"] == projeto_id)
-    assert projeto_atual["status"] == "aguardando_pagamento"
+    # Era a única unidade: o anúncio sai da vitrine pública
+    assert projeto_id not in [p["id"] for p in client.get("/projetos/").json()]
 
     # 2. Confirmar pagamento (simula o webhook do gateway)
-    res = client.post(f"/projetos/{projeto_id}/pix/confirmar", headers=auth_header(token_comprador))
+    res = client.post(f"/pedidos/{pedido_id}/pix/confirmar", headers=auth_header(token_comprador))
     assert res.status_code == 200, res.text
+    assert res.json()["status"] == "pagamento_retido"
     codigo = res.json()["codigo_verificacao"]
     assert len(codigo) == 6
 
-    projeto_atual = next(p for p in client.get("/projetos/").json() if p["id"] == projeto_id)
-    assert projeto_atual["status"] == "pagamento_retido"
-    assert projeto_atual["valor_no_escrow"] == 250.0
-
     # 3. Liberar com código errado falha
-    res = client.post(
-        f"/projetos/{projeto_id}/liberar/",
-        json={"codigo": "000000"},
-        headers=auth_header(token_comprador),
-    )
+    res = client.post(f"/pedidos/{pedido_id}/liberar/", json={"codigo": "000000"},
+                      headers=auth_header(token_comprador))
     assert res.status_code == 400
 
     # 4. Liberar com código certo funciona e devolve o conteúdo digital
-    res = client.post(
-        f"/projetos/{projeto_id}/liberar/",
-        json={"codigo": codigo},
-        headers=auth_header(token_comprador),
-    )
+    res = client.post(f"/pedidos/{pedido_id}/liberar/", json={"codigo": codigo},
+                      headers=auth_header(token_comprador))
     assert res.status_code == 200, res.text
     liberado = res.json()
     assert liberado["status"] == "finalizado"
     assert liberado["conteudo_digital"] == "link-curso-secreto"
+
+    # 5. Pagar de novo um pedido já pago não funciona
+    res = client.post(f"/pedidos/{pedido_id}/pix/confirmar", headers=auth_header(token_comprador))
+    assert res.status_code == 404
 
 
 def test_apenas_comprador_pode_liberar_pagamento(client):
@@ -144,54 +152,66 @@ def test_apenas_comprador_pode_liberar_pagamento(client):
     _, token_terceiro = cadastrar_e_logar(client, email="terceiro@exemplo.com")
 
     projeto_id = _publicar_produto(client, token_vendedor)
-    client.post(f"/projetos/{projeto_id}/checkout/pix/", headers=auth_header(token_comprador))
-    res = client.post(f"/projetos/{projeto_id}/pix/confirmar", headers=auth_header(token_comprador))
-    codigo = res.json()["codigo_verificacao"]
+    pedido_id = _checkout(client, projeto_id, token_comprador)
+    codigo = _pagar(client, pedido_id, token_comprador)
 
     # Um terceiro (nem comprador nem vendedor) não pode liberar, mesmo com o código certo
-    res = client.post(
-        f"/projetos/{projeto_id}/liberar/",
-        json={"codigo": codigo},
-        headers=auth_header(token_terceiro),
-    )
+    res = client.post(f"/pedidos/{pedido_id}/liberar/", json={"codigo": codigo},
+                      headers=auth_header(token_terceiro))
+    assert res.status_code == 403
+    # Nem o vendedor
+    res = client.post(f"/pedidos/{pedido_id}/liberar/", json={"codigo": codigo},
+                      headers=auth_header(token_vendedor))
     assert res.status_code == 403
 
 
+def test_apenas_comprador_pode_confirmar_o_pix(client):
+    _, token_vendedor = cadastrar_e_logar(client, email="vendedor@exemplo.com")
+    _, token_comprador = cadastrar_e_logar(client, email="comprador@exemplo.com")
+    _, token_terceiro = cadastrar_e_logar(client, email="terceiro@exemplo.com")
+    pedido_id = _checkout(client, _publicar_produto(client, token_vendedor), token_comprador)
+
+    res = client.post(f"/pedidos/{pedido_id}/pix/confirmar", headers=auth_header(token_terceiro))
+    assert res.status_code == 404
+
+
 def test_codigo_verificacao_aparece_em_meus_pedidos_mas_nao_na_vitrine_publica(client):
-    # Bug real que achei no front: "Meus Pedidos" mostrava "undefined" no
-    # lugar do código de liberação, porque o schema público "Projeto" não
-    # tinha esse campo. Aqui garanto que (a) o comprador vê o código em
-    # "/usuarios/{id}/pedidos" depois de confirmar o Pix, e (b) a vitrine
-    # pública ("/projetos/") continua SEM esse campo — ele não pode vazar
-    # pra qualquer pessoa que não é parte da transação.
+    # Garante que (a) o comprador vê o código em "/usuarios/{id}/pedidos"
+    # depois de confirmar o Pix, e (b) a vitrine pública ("/projetos/") não
+    # tem esse campo — ele não pode vazar pra quem não é parte da transação.
     _, token_vendedor = cadastrar_e_logar(client, email="vendedor@exemplo.com")
     uid_comprador, token_comprador = cadastrar_e_logar(client, email="comprador@exemplo.com")
 
-    projeto_id = _publicar_produto(client, token_vendedor)
-    client.post(f"/projetos/{projeto_id}/checkout/pix/", headers=auth_header(token_comprador))
-    res = client.post(f"/projetos/{projeto_id}/pix/confirmar", headers=auth_header(token_comprador))
-    codigo = res.json()["codigo_verificacao"]
+    projeto_id = _publicar_produto(client, token_vendedor, estoque=2)
+    pedido_id = _checkout(client, projeto_id, token_comprador)
+    codigo = _pagar(client, pedido_id, token_comprador)
 
     pedidos = client.get(f"/usuarios/{uid_comprador}/pedidos", headers=auth_header(token_comprador)).json()
-    pedido = next(p for p in pedidos if p["id"] == projeto_id)
+    pedido = next(p for p in pedidos if p["id"] == pedido_id)
     assert pedido["codigo_verificacao"] == codigo
+    assert pedido["projeto_id"] == projeto_id
 
-    vitrine = client.get("/projetos/").json()
-    produto_na_vitrine = next(p for p in vitrine if p["id"] == projeto_id)
+    produto_na_vitrine = next(p for p in client.get("/projetos/").json() if p["id"] == projeto_id)
     assert "codigo_verificacao" not in produto_na_vitrine
+    assert "cliente_id" not in produto_na_vitrine
 
 
-def test_nao_pode_pagar_projeto_que_nao_esta_aberto(client):
+def test_ultima_unidade_nao_pode_ser_comprada_duas_vezes(client):
     _, token_vendedor = cadastrar_e_logar(client, email="vendedor@exemplo.com")
     _, token_comprador1 = cadastrar_e_logar(client, email="comprador1@exemplo.com")
     _, token_comprador2 = cadastrar_e_logar(client, email="comprador2@exemplo.com")
 
-    projeto_id = _publicar_produto(client, token_vendedor)
-    client.post(f"/projetos/{projeto_id}/checkout/pix/", headers=auth_header(token_comprador1))
+    projeto_id = _publicar_produto(client, token_vendedor)  # estoque 1
+    _checkout(client, projeto_id, token_comprador1)
 
-    # Outro comprador tenta gerar Pix pro mesmo projeto, que já não está mais ABERTO
+    # Outro comprador tenta gerar Pix pro mesmo anúncio, já sem estoque
     res = client.post(f"/projetos/{projeto_id}/checkout/pix/", headers=auth_header(token_comprador2))
-    assert res.status_code == 404
+    assert res.status_code == 409
+
+
+def test_checkout_de_anuncio_inexistente_da_404(client):
+    _, token = cadastrar_e_logar(client)
+    assert client.post("/projetos/9999/checkout/pix/", headers=auth_header(token)).status_code == 404
 
 
 # ---------------------------------------------------------------------------
@@ -243,15 +263,14 @@ def test_home_page_carrega(client):
 # 1 caractere, e-mail sem validar, anúncio com título de 100 KB...)
 # ---------------------------------------------------------------------------
 
-import pytest
-
 JSON = {"Content-Type": "application/json"}
 
 
 @pytest.mark.parametrize("valor_json", ["-50", "0", "NaN", "Infinity", "1e308"])
 def test_anuncio_rejeita_valor_invalido(client, valor_json):
     _, token = cadastrar_e_logar(client)
-    corpo = '{"titulo": "Produto X", "valor": %s, "conteudo_digital": "x"}' % valor_json
+    # Corpo montado à mão: NaN/Infinity não são JSON válido para o json=...
+    corpo = '{"titulo": "Produto X", "valor": ' + valor_json + ', "conteudo_digital": "x"}'
     res = client.post("/projetos/", content=corpo, headers={**JSON, **auth_header(token)})
     assert res.status_code == 422, res.text
 
@@ -310,29 +329,31 @@ def test_vendedor_nao_pode_comprar_o_proprio_anuncio(client):
     res = client.post(f"/projetos/{projeto_id}/checkout/pix/", headers=auth_header(token_vendedor))
     assert res.status_code == 400
 
-    # O anúncio continua à venda (não ficou preso em "aguardando pagamento").
+    # O anúncio continua à venda (o estoque não foi reservado).
     produto = next(p for p in client.get("/projetos/").json() if p["id"] == projeto_id)
-    assert produto["status"] == "aberto"
+    assert produto["estoque"] == 1
 
 
 def test_conteudo_digital_so_aparece_em_pedidos_depois_de_liberar(client):
     _, token_vendedor = cadastrar_e_logar(client, email="vendedor@exemplo.com")
     uid_comprador, token_comprador = cadastrar_e_logar(client, email="comprador@exemplo.com")
-    projeto_id = _publicar_produto(client, token_vendedor)
+    projeto_id = _publicar_produto(client, token_vendedor, estoque=2)
+
+    pedido_id = _checkout(client, projeto_id, token_comprador)
 
     def meu_pedido():
         pedidos = client.get(f"/usuarios/{uid_comprador}/pedidos", headers=auth_header(token_comprador)).json()
-        return next(p for p in pedidos if p["id"] == projeto_id)
+        return next(p for p in pedidos if p["id"] == pedido_id)
 
-    client.post(f"/projetos/{projeto_id}/checkout/pix/", headers=auth_header(token_comprador))
     assert meu_pedido()["conteudo_digital"] is None          # aguardando Pix
+    assert meu_pedido()["pix_copia_cola"]                     # dá pra pagar depois
 
-    codigo = client.post(f"/projetos/{projeto_id}/pix/confirmar", headers=auth_header(token_comprador)).json()["codigo_verificacao"]
+    codigo = _pagar(client, pedido_id, token_comprador)
     assert meu_pedido()["conteudo_digital"] is None          # pago, mas ainda em escrow
+    assert meu_pedido()["pix_copia_cola"] is None
 
-    client.post(f"/projetos/{projeto_id}/liberar/", json={"codigo": codigo}, headers=auth_header(token_comprador))
-    # Depois de liberado, o comprador consegue rever o conteúdo quando quiser
-    # (antes ele só vinha uma vez na resposta de "/liberar/" e se perdia).
+    client.post(f"/pedidos/{pedido_id}/liberar/", json={"codigo": codigo}, headers=auth_header(token_comprador))
+    # Depois de liberado, o comprador consegue rever o conteúdo quando quiser.
     assert meu_pedido()["conteudo_digital"] == "link-curso-secreto"
 
     # E a vitrine pública continua sem expor o conteúdo.
@@ -343,11 +364,18 @@ def test_conteudo_digital_so_aparece_em_pedidos_depois_de_liberar(client):
 def test_liberar_com_codigo_nao_ascii_responde_400_e_nao_500(client):
     _, token_vendedor = cadastrar_e_logar(client, email="vendedor@exemplo.com")
     _, token_comprador = cadastrar_e_logar(client, email="comprador@exemplo.com")
-    projeto_id = _publicar_produto(client, token_vendedor)
-    client.post(f"/projetos/{projeto_id}/checkout/pix/", headers=auth_header(token_comprador))
-    client.post(f"/projetos/{projeto_id}/pix/confirmar", headers=auth_header(token_comprador))
+    pedido_id = _checkout(client, _publicar_produto(client, token_vendedor), token_comprador)
+    _pagar(client, pedido_id, token_comprador)
 
-    res = client.post(f"/projetos/{projeto_id}/liberar/", json={"codigo": "códígo✓"}, headers=auth_header(token_comprador))
+    res = client.post(f"/pedidos/{pedido_id}/liberar/", json={"codigo": "códígo✓"}, headers=auth_header(token_comprador))
+    assert res.status_code == 400
+
+
+def test_liberar_antes_de_pagar_nao_funciona(client):
+    _, token_vendedor = cadastrar_e_logar(client, email="vendedor@exemplo.com")
+    _, token_comprador = cadastrar_e_logar(client, email="comprador@exemplo.com")
+    pedido_id = _checkout(client, _publicar_produto(client, token_vendedor), token_comprador)
+    res = client.post(f"/pedidos/{pedido_id}/liberar/", json={"codigo": "123456"}, headers=auth_header(token_comprador))
     assert res.status_code == 400
 
 
@@ -356,14 +384,18 @@ def test_total_de_vendas_soma_apenas_finalizados(client):
     _, token_comprador = cadastrar_e_logar(client, email="comprador@exemplo.com")
 
     vendido = _publicar_produto(client, token_vendedor, valor=250.0)
-    _publicar_produto(client, token_vendedor, valor=999.0)  # continua aberto: não conta
+    _publicar_produto(client, token_vendedor, valor=999.0)  # continua à venda: não conta
 
-    client.post(f"/projetos/{vendido}/checkout/pix/", headers=auth_header(token_comprador))
-    codigo = client.post(f"/projetos/{vendido}/pix/confirmar", headers=auth_header(token_comprador)).json()["codigo_verificacao"]
-    client.post(f"/projetos/{vendido}/liberar/", json={"codigo": codigo}, headers=auth_header(token_comprador))
+    pedido_id = _checkout(client, vendido, token_comprador)
+    codigo = _pagar(client, pedido_id, token_comprador)
+    client.post(f"/pedidos/{pedido_id}/liberar/", json={"codigo": codigo}, headers=auth_header(token_comprador))
 
     res = client.get(f"/vendedor/{uid_vendedor}/total-vendas", headers=auth_header(token_vendedor))
-    assert res.json() == {"total_vendas_concluidas": 250.0, "itens_vendidos": 1}
+    assert res.json() == {
+        "total_vendas_concluidas": 250.0,
+        "total_vendas_concluidas_centavos": 25000,
+        "itens_vendidos": 1,
+    }
 
 
 # --- BUSCA / FILTROS / PAGINAÇÃO DA VITRINE ---------------------------------
@@ -443,11 +475,11 @@ def test_busca_paginacao(client):
     assert client.get("/projetos/busca", params={"pagina": 99}).json()["pagina"] == 2
 
 
-def test_busca_so_mostra_anuncios_abertos(client):
+def test_busca_so_mostra_anuncios_com_estoque(client):
     token, ids = _vitrine_de_teste(client)
     _, comprador = cadastrar_e_logar(client, email="comp-busca@x.com")
     assert client.post(f"/projetos/{ids['mouse']}/checkout/pix/", headers=auth_header(comprador)).status_code == 200
-    body = client.get("/projetos/busca").json()
+    body = client.get("/projetos/busca").json()  # o mouse tinha 1 unidade: esgotou
     assert body["total"] == 3 and ids["mouse"] not in [i["id"] for i in body["itens"]]
     assert "perifericos" not in body["categorias"]
 
@@ -461,7 +493,7 @@ def test_busca_rejeita_parametros_invalidos(client, params):
     assert res.status_code == 422 and isinstance(res.json()["detail"], str)
 
 
-def test_por_ids_devolve_so_abertos_e_valida_entrada(client):
+def test_por_ids_devolve_so_anuncios_a_venda_e_valida_entrada(client):
     token, ids = _vitrine_de_teste(client)
     _, comprador = cadastrar_e_logar(client, email="comp-ids@x.com")
     client.post(f"/projetos/{ids['mouse']}/checkout/pix/", headers=auth_header(comprador))

@@ -388,6 +388,11 @@
                     </div>
 
                     <div class="form-group">
+                        <label for="anun-estoque">Estoque (unidades à venda)</label>
+                        <input id="anun-estoque" type="number" step="1" min="1" max="10000" value="1" class="modern-input">
+                    </div>
+
+                    <div class="form-group">
                         <label for="anun-conteudo">Dados de Entrega (Segredo)</label>
                         <textarea id="anun-conteudo" class="modern-input" rows="4" placeholder="Link do Drive, Código de Rastreio, Chave de Ativação..." required></textarea>
                         <small><i class="fas fa-lock"></i> Dados criptografados. Liberados apenas após pagamento.</small>
@@ -420,6 +425,6 @@
     </footer>
 
     <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
-    <script src="/static/js/script.js"></script>
+    <script src="/static/js/script.js?v=2"></script>
 </body>
 </html>

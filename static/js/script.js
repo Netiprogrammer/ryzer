@@ -406,7 +406,7 @@ function verDetalhes(id) {
     bc.innerText = CATEGORIA_NOME[p.categoria] || 'Geral';
     bc.onclick = () => filtrarCategoria(p.categoria);
     document.getElementById('bread-nome').innerText = p.titulo;
-    document.getElementById('det-desc').innerText = `Vendido por ${p.vendedor_nome}\n\nO pagamento fica retido em escrow até você confirmar o recebimento com o código enviado após a compra.`;
+    document.getElementById('det-desc').innerText = `Vendido por ${p.vendedor_nome} · ${p.estoque} em estoque\n\nO pagamento fica retido em escrow até você confirmar o recebimento com o código enviado após a compra.`;
     
     const btn = document.getElementById('btn-add-cart-detail');
     const newBtn = btn.cloneNode(true);
@@ -468,10 +468,11 @@ async function renderCarrinho() {
     }
     if (idsValidos.length === 0) return renderCarrinho();
 
-    let total = 0;
+    // Soma em centavos (inteiros): somar floats de reais acumula erro.
+    let totalCentavos = 0;
     container.innerHTML = idsValidos.map((id, idx) => {
         const p = porId[id];
-        total += p.valor;
+        totalCentavos += p.valor_centavos;
         return `
             <div class="cart-item fade-in">
                 <div class="cart-item-icon">${getImagemProduto(p.categoria)}</div>
@@ -486,8 +487,8 @@ async function renderCarrinho() {
             </div>`;
     }).join('');
 
-    document.getElementById('cart-subtotal').innerText = formatMoney(total);
-    document.getElementById('cart-total').innerText = formatMoney(total);
+    document.getElementById('cart-subtotal').innerText = formatMoney(totalCentavos / 100);
+    document.getElementById('cart-total').innerText = formatMoney(totalCentavos / 100);
 }
 
 function removeCart(idx) {
@@ -520,6 +521,7 @@ async function finalizarCompra() {
 
     // Gera uma cobrança Pix (simulada) para cada item do carrinho
     const cobrancas = [];
+    let ultimoErro = null;
     for (const id of cart) {
         try {
             const res = await fetch(`${API_BASE}/projetos/${id}/checkout/pix/`, {
@@ -528,12 +530,14 @@ async function finalizarCompra() {
             });
             if (res.ok) {
                 cobrancas.push(await res.json());
+            } else {
+                ultimoErro = msgErro(await res.json().catch(() => ({})), null);
             }
         } catch (e) { console.error(e); }
     }
 
     if (cobrancas.length === 0) {
-        Swal.fire({ icon: 'error', title: 'Erro', text: 'Não foi possível gerar o Pix. Sessão expirada?', background: '#202024', color: '#e1e1e6' });
+        Swal.fire({ icon: 'error', title: 'Erro', text: ultimoErro || 'Não foi possível gerar o Pix. Sessão expirada?', background: '#202024', color: '#e1e1e6' });
         return;
     }
 
@@ -541,7 +545,7 @@ async function finalizarCompra() {
 }
 
 async function mostrarModalPix(cobrancas) {
-    const total = cobrancas.reduce((soma, c) => soma + c.valor, 0);
+    const total = cobrancas.reduce((soma, c) => soma + c.valor_centavos, 0) / 100;
     const primeiraCobranca = cobrancas[0];
 
     const html = `
@@ -562,7 +566,7 @@ async function mostrarModalPix(cobrancas) {
         html,
         showCancelButton: true,
         confirmButtonText: 'Já paguei (simular)',
-        cancelButtonText: 'Cancelar',
+        cancelButtonText: 'Pagar depois',
         confirmButtonColor: '#00bf63',
         cancelButtonColor: '#d33',
         background: '#202024',
@@ -581,7 +585,7 @@ async function mostrarModalPix(cobrancas) {
     const codigos = [];
     for (const cobranca of cobrancas) {
         try {
-            const res = await fetch(`${API_BASE}/projetos/${cobranca.projeto_id}/pix/confirmar`, {
+            const res = await fetch(`${API_BASE}/pedidos/${cobranca.pedido_id}/pix/confirmar`, {
                 method: 'POST',
                 headers: authHeaders()
             });
@@ -622,11 +626,11 @@ async function carregarDashboard() {
             document.getElementById('dash-count').innerText = dataTotal.itens_vendidos ?? 0;
         }
 
-        const resProjs = await fetch(`${API_BASE}/projetos/`);
-        const todos = await resProjs.json();
-        // Esta aba é só do vendedor (anúncios e vendas). As compras ficam em
-        // "Minhas Compras", onde também está o botão de confirmar recebimento.
-        const meus = todos.filter(p => p.vendedor_id == uid);
+        // Painel do próprio vendedor: anúncios com estoque e resumo das
+        // vendas de cada um (rota autenticada; a lista pública não traz isso).
+        const resAnuncios = await fetch(`${API_BASE}/vendedor/${uid}/anuncios`, { headers: authHeaders() });
+        if (!resAnuncios.ok) throw new Error();
+        const meus = await resAnuncios.json();
 
         const tbody = document.getElementById('lista-vendas-table');
         tbody.innerHTML = "";
@@ -636,21 +640,23 @@ async function carregarDashboard() {
             return;
         }
 
-        const STATUS_VENDEDOR = {
-            aberto:               { texto: 'À venda',          cor: 'var(--text-muted)' },
-            aguardando_pagamento: { texto: 'Aguardando Pix',   cor: '#ffc107' },
-            pagamento_retido:     { texto: 'Pago (em escrow)', cor: '#ffc107' },
-            finalizado:           { texto: 'Vendido',          cor: 'var(--primary)' },
-            cancelado:            { texto: 'Cancelado',        cor: '#ff5555' },
-        };
+        meus.forEach(a => {
+            let texto, cor;
+            if (!a.ativo) { texto = 'Inativo'; cor = '#ff5555'; }
+            else if (a.estoque > 0) { texto = `À venda (${a.estoque} em estoque)`; cor = 'var(--text-muted)'; }
+            else { texto = 'Esgotado'; cor = 'var(--primary)'; }
 
-        meus.forEach(p => {
-            const st = STATUS_VENDEDOR[p.status] || { texto: p.status, cor: 'var(--text-muted)' };
+            const resumo = [];
+            if (a.vendas_finalizadas) resumo.push(`${a.vendas_finalizadas} vendido(s)`);
+            if (a.em_escrow) resumo.push(`${a.em_escrow} em escrow`);
+            if (a.aguardando_pagamento) resumo.push(`${a.aguardando_pagamento} aguardando Pix`);
+
             tbody.innerHTML += `
                 <tr>
-                    <td>${esc(p.titulo)}</td>
-                    <td style="font-weight:bold; color:var(--primary)">${formatMoney(p.valor)}</td>
-                    <td><span class="status-badge" style="color:${st.cor}">${esc(st.texto)}</span></td>
+                    <td>${esc(a.titulo)}</td>
+                    <td style="font-weight:bold; color:var(--primary)">${formatMoney(a.valor)}</td>
+                    <td><span class="status-badge" style="color:${cor}">${esc(texto)}</span>
+                        ${resumo.length ? `<br><small style="color:var(--text-muted)">${esc(resumo.join(' · '))}</small>` : ''}</td>
                 </tr>`;
         });
     } catch (e) {
@@ -674,7 +680,7 @@ async function liberarPagamento(id) {
     if (!codigo) return;
 
     try {
-        const res = await fetch(`${API_BASE}/projetos/${id}/liberar/`, {
+        const res = await fetch(`${API_BASE}/pedidos/${id}/liberar/`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', ...authHeaders() },
             body: JSON.stringify({ codigo: codigo })
@@ -703,14 +709,39 @@ async function liberarPagamento(id) {
     } catch (e) { Swal.fire({title: 'Erro', text: 'Falha na conexão.', icon: 'error', background: '#202024', color: '#e1e1e6'}); }
 }
 
+async function pagarPedido(id) {
+    try {
+        const res = await fetch(`${API_BASE}/pedidos/${id}/pix/confirmar`, {
+            method: 'POST',
+            headers: authHeaders()
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+            return Swal.fire({ title: 'Não foi possível confirmar', text: msgErro(data, 'Tente novamente.'), icon: 'error', background: '#202024', color: '#e1e1e6' });
+        }
+        Swal.fire({
+            icon: 'success',
+            title: 'Pagamento Confirmado!',
+            html: `O dinheiro fica retido até você confirmar o recebimento.<br><br>Código de liberação:<br><b style="color:var(--primary)">${esc(data.codigo_verificacao)}</b>`,
+            confirmButtonColor: '#00bf63',
+            background: '#202024',
+            color: '#e1e1e6'
+        });
+        carregarPedidos('grid-pedidos-page');
+        carregarPedidos('grid-meus-pedidos');
+    } catch (e) { Swal.fire({ title: 'Erro', text: 'Falha na conexão.', icon: 'error', background: '#202024', color: '#e1e1e6' }); }
+}
+
 async function publicarAnuncio() {
     const titulo = document.getElementById('anun-titulo').value;
     const valor = document.getElementById('anun-valor').value;
     const categoria = document.getElementById('anun-cat').value;
     const conteudo = document.getElementById('anun-conteudo').value;
+    const estoque = parseInt(document.getElementById('anun-estoque').value || '1', 10);
 
     if (!titulo || !valor || !conteudo) return Toast.fire({ icon: 'warning', title: 'Preencha todos os campos' });
     if (!(parseFloat(valor) > 0)) return Toast.fire({ icon: 'warning', title: 'O valor precisa ser maior que zero' });
+    if (!(estoque >= 1)) return Toast.fire({ icon: 'warning', title: 'O estoque precisa ser pelo menos 1' });
 
     Swal.showLoading();
 
@@ -722,7 +753,8 @@ async function publicarAnuncio() {
                 titulo: titulo,
                 valor: parseFloat(valor),
                 categoria: categoria,
-                conteudo_digital: conteudo
+                conteudo_digital: conteudo,
+                estoque: estoque
             })
         });
         if (res.ok) { 
@@ -790,7 +822,13 @@ async function carregarPedidos(containerId = 'grid-pedidos-page') {
         pedidos.forEach(pedido => {
             let detalhe;
             if (pedido.status === 'aguardando_pagamento') {
-                detalhe = `<p class="pedido-status" style="color:#ffc107;">⏳ Aguardando confirmação do Pix</p>`;
+                // Antes o aviso dizia "finalize o pagamento em Meus Pedidos",
+                // mas aqui não havia botão para isso: o pedido ficava preso.
+                detalhe = `
+                    <p class="pedido-status" style="color:#ffc107;">⏳ Aguardando confirmação do Pix</p>
+                    <button class="btn-liberar" onclick="pagarPedido(${Number(pedido.id)})">
+                        <i class="fas fa-qrcode"></i> Já paguei (simular)
+                    </button>`;
             } else if (pedido.status === 'pagamento_retido') {
                 detalhe = `
                     <p class="pedido-status" style="color:#ffc107;">🔑 Código de liberação: <strong style="font-size:16px">${esc(pedido.codigo_verificacao)}</strong></p>

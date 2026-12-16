@@ -31,6 +31,10 @@ class Settings(BaseSettings):
     # Em produção, defina SECRET_KEY no ambiente com um valor fixo e secreto.
     SECRET_KEY: str = secrets.token_hex(32)
 
+    # Na subida da aplicação: aplica as migrações pendentes e cria os dados
+    # de demonstração. Os testes desligam isso (usam um banco em memória).
+    PREPARAR_BANCO_NO_STARTUP: bool = True
+
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24
 
