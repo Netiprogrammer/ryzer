@@ -1,18 +1,22 @@
-import os
+import math
+import time
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Depends, HTTPException, Request
+from pathlib import Path
+from typing import List, Literal, Optional
+
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
-from pathlib import Path
-from typing import List, Literal, Optional
-from fastapi import Query
 
-from backend import crud, database, models, schemas, security
-from backend.database import engine, Base, get_db
+from backend import crud, models, schemas, security
+from backend.config import settings
+from backend.database import get_db
+from backend.dinheiro import centavos_para_reais
 
 # --- CONFIGURAÇÃO DE CAMINHOS ABSOLUTOS ---
 # Isso garante que o sistema ache as pastas static e templates na raiz
@@ -22,24 +26,30 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """
-    Garante que o banco tenha as tabelas certas (e dados de demonstração)
-    toda vez que a aplicação sobe, sem depender de nenhum passo manual
-    (ex.: rodar um script via shell no servidor). Isso é essencial em
-    produção: a primeira vez que o serviço sobe contra um banco novo
-    (como um Postgres recém-criado), as tabelas ainda não existem.
+    Garante que o banco esteja na versão certa do schema (migrações do
+    Alembic) e com os dados de demonstração toda vez que a aplicação sobe,
+    sem depender de nenhum passo manual no servidor.
 
-    Tudo aqui é seguro de rodar repetidas vezes: 'create_all' não recria
-    tabelas que já existem, e 'criar_usuario_inicial' já confere se o
-    admin/vendedor demo existem antes de inserir.
+    Tudo aqui é seguro de rodar repetidas vezes e por vários processos ao
+    mesmo tempo: as migrações só aplicam o que falta, e um advisory lock do
+    Postgres faz os workers do gunicorn esperarem a vez (veja migracoes.py).
     """
-    from backend.criar_usuario import criar_usuario_inicial
-    try:
-        criar_usuario_inicial()
-    except Exception as e:
-        # Não deixamos uma falha aqui derrubar a aplicação inteira — só
-        # registramos no log pra investigar. Sem isso, um erro transitório
-        # de conexão no boot tiraria o site do ar por completo.
-        print(f"⚠️  Falha ao preparar o banco de dados no startup: {e}")
+    if settings.PREPARAR_BANCO_NO_STARTUP:
+        from backend.criar_usuario import criar_usuario_inicial
+        # Erros transitórios de conexão (ex.: o Neon "acordando") ganham
+        # algumas novas tentativas. Se ainda assim falhar, a aplicação NÃO
+        # sobe: antes, o erro era só impresso e o site ficava no ar com todas
+        # as rotas quebradas (e o /health dizendo que estava tudo bem). Com a
+        # falha explícita, o deploy falha e a versão anterior continua no ar.
+        for tentativa in range(1, 4):
+            try:
+                criar_usuario_inicial()
+                break
+            except OperationalError as e:
+                if tentativa == 3:
+                    raise
+                print(f"⚠️  Banco indisponível no startup (tentativa {tentativa}/3): {e}")
+                time.sleep(2 * tentativa)
     yield
 
 
@@ -54,7 +64,7 @@ app = FastAPI(title="Ryzer Marketplace", lifespan=lifespan)
 _NOMES_CAMPOS = {
     "titulo": "Título", "valor": "Valor", "categoria": "Categoria",
     "conteudo_digital": "Conteúdo a entregar", "preco_min": "Preço mínimo", "preco_max": "Preço máximo", "pagina": "Página", "por_pagina": "Itens por página", "ordem": "Ordenação", "q": "Busca", "nome": "Nome",
-    "email": "E-mail", "senha": "Senha", "codigo": "Código",
+    "email": "E-mail", "senha": "Senha", "codigo": "Código", "estoque": "Estoque",
 }
 
 
@@ -127,6 +137,22 @@ def cadastrar_usuario(usuario: schemas.UsuarioCreate, db: Session = Depends(get_
         raise HTTPException(status_code=400, detail="E-mail já cadastrado.")
     return crud.create_usuario(db=db, usuario=usuario)
 
+def _pedido_comprador(p: models.Pedido) -> schemas.PedidoComprador:
+    finalizado = p.status == models.StatusPedido.FINALIZADO
+    aguardando = p.status == models.StatusPedido.AGUARDANDO_PAGAMENTO
+    return schemas.PedidoComprador(
+        id=p.id, projeto_id=p.anuncio_id, titulo=p.anuncio.titulo,
+        valor=centavos_para_reais(p.valor_centavos), valor_centavos=p.valor_centavos,
+        status=p.status.value,
+        codigo_verificacao=p.codigo_verificacao,
+        # O Pix pendente volta para o comprador poder pagar depois, e o
+        # conteúdo digital só sai depois que ele libera o pagamento (escrow).
+        pix_copia_cola=p.pix_copia_cola if aguardando else None,
+        conteudo_digital=p.anuncio.conteudo_digital if finalizado else None,
+        data_criacao=p.criado_em,
+    )
+
+
 @app.get("/usuarios/{usuario_id}/pedidos", response_model=List[schemas.PedidoComprador], tags=["Usuários"])
 def listar_meus_pedidos(
     usuario_id: int,
@@ -135,18 +161,7 @@ def listar_meus_pedidos(
 ):
     if current_user.id != usuario_id:
         raise HTTPException(status_code=403, detail="Você só pode ver os seus próprios pedidos.")
-
-    pedidos = [
-        schemas.PedidoComprador.model_validate(p)
-        for p in crud.get_projetos_por_cliente(db, usuario_id)
-    ]
-    # O conteúdo digital só é entregue depois que o comprador libera o
-    # pagamento. Antes disso (aguardando Pix / pagamento retido) ele não sai
-    # nem pra quem comprou — senão o escrow não faria sentido.
-    for pedido in pedidos:
-        if pedido.status != schemas.StatusProjetoSchema.FINALIZADO:
-            pedido.conteudo_digital = None
-    return pedidos
+    return [_pedido_comprador(p) for p in crud.get_pedidos_por_comprador(db, usuario_id)]
 
 @app.get("/vendedor/{vendedor_id}/total-vendas", tags=["Usuários"])
 def total_vendas_vendedor(
@@ -156,27 +171,42 @@ def total_vendas_vendedor(
 ):
     if current_user.id != vendedor_id:
         raise HTTPException(status_code=403, detail="Você só pode ver as suas próprias vendas.")
+    total_centavos = crud.somar_vendas_vendedor_centavos(db, vendedor_id)
     return {
-        "total_vendas_concluidas": crud.somar_vendas_vendedor(db, vendedor_id),
+        "total_vendas_concluidas": centavos_para_reais(total_centavos),
+        "total_vendas_concluidas_centavos": total_centavos,
         "itens_vendidos": crud.contar_vendas_vendedor(db, vendedor_id),
     }
 
-@app.post("/projetos/", response_model=schemas.Projeto, tags=["Projetos"])
+@app.get("/vendedor/{vendedor_id}/anuncios", response_model=List[schemas.AnuncioDoVendedor], tags=["Usuários"])
+def anuncios_do_vendedor(
+    vendedor_id: int,
+    current_user: models.Usuario = Depends(security.get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Painel do vendedor: seus anúncios, estoque e resumo das vendas de cada um."""
+    if current_user.id != vendedor_id:
+        raise HTTPException(status_code=403, detail="Você só pode ver os seus próprios anúncios.")
+    return crud.anuncios_do_vendedor(db, vendedor_id)
+
+@app.post("/projetos/", response_model=schemas.ProjetoVitrine, tags=["Anúncios"])
 def criar_anuncio(
     projeto: schemas.ProjetoCreate,
     current_user: models.Usuario = Depends(security.get_current_user),
     db: Session = Depends(get_db),
 ):
     # vendedor_id é sempre o usuário autenticado, nunca algo vindo do corpo
-    # da requisição — isso impedia (antes dessa correção) qualquer pessoa
-    # de publicar um anúncio em nome de outro vendedor.
-    return crud.create_projeto(db=db, projeto=projeto, vendedor_id=current_user.id)
+    # da requisição — isso impede qualquer pessoa de publicar um anúncio em
+    # nome de outro vendedor.
+    anuncio = crud.create_anuncio(db=db, anuncio=projeto, vendedor_id=current_user.id)
+    return crud.para_vitrine(anuncio)
 
-@app.get("/projetos/", response_model=List[schemas.Projeto], tags=["Projetos"])
+@app.get("/projetos/", response_model=List[schemas.ProjetoVitrine], tags=["Anúncios"])
 def listar_anuncios(db: Session = Depends(get_db)):
-    return crud.get_projetos(db)
+    """Anúncios à venda (visão pública: sem compradores nem conteúdo digital)."""
+    return crud.listar_vitrine(db)
 
-@app.get("/projetos/busca", response_model=schemas.ResultadoBusca, tags=["Projetos"])
+@app.get("/projetos/busca", response_model=schemas.ResultadoBusca, tags=["Anúncios"])
 def buscar_anuncios(
     q: Optional[str] = Query(None, max_length=80),
     categoria: Optional[schemas.Categoria] = None,
@@ -192,14 +222,18 @@ def buscar_anuncios(
         raise HTTPException(status_code=422, detail="Itens por página: use 12, 24 ou 48.")
     if preco_min is not None and preco_max is not None and preco_min > preco_max:
         raise HTTPException(status_code=422, detail="O preço mínimo não pode ser maior que o máximo.")
-    return crud.buscar_projetos(
-        db, q=q, categoria=categoria, preco_min=preco_min, preco_max=preco_max,
+    # Filtro de preço é tolerante a casas decimais (é só um filtro): o mínimo
+    # arredonda para cima e o máximo para baixo, ficando sempre dentro da faixa.
+    min_c = math.ceil(round(preco_min * 100, 6)) if preco_min is not None else None
+    max_c = math.floor(round(preco_max * 100, 6)) if preco_max is not None else None
+    return crud.buscar_anuncios(
+        db, q=q, categoria=categoria, preco_min_centavos=min_c, preco_max_centavos=max_c,
         ordem=ordem, pagina=pagina, por_pagina=por_pagina,
     )
 
-@app.get("/projetos/por-ids", response_model=List[schemas.ProjetoVitrine], tags=["Projetos"])
+@app.get("/projetos/por-ids", response_model=List[schemas.ProjetoVitrine], tags=["Anúncios"])
 def anuncios_por_ids(ids: str = Query("", max_length=400), db: Session = Depends(get_db)):
-    """Carrinho: devolve os anúncios ainda abertos entre os ids informados (ex.: ?ids=1,2,3)."""
+    """Carrinho: devolve os anúncios ainda à venda entre os ids informados (ex.: ?ids=1,2,3)."""
     try:
         lista = [int(i) for i in ids.split(",") if i.strip()][:50]
     except ValueError:
@@ -213,32 +247,30 @@ def iniciar_checkout_pix(
     db: Session = Depends(get_db),
 ):
     """
-    Gera uma cobrança Pix SIMULADA para o projeto (QR code + copia-e-cola).
-    Nenhum pagamento real acontece aqui — é só para demonstrar o fluxo.
+    Cria um PEDIDO para o anúncio (reservando uma unidade do estoque) e gera
+    a cobrança Pix SIMULADA (QR code + copia-e-cola). Nenhum pagamento real
+    acontece aqui — é só para demonstrar o fluxo.
     """
-    # Ninguém compra o próprio anúncio (senão dava pra "vender" pra si mesmo
-    # e inflar o saldo/itens vendidos sem comprador de verdade).
-    anuncio = crud.get_projeto_by_id(db, projeto_id)
-    if anuncio and anuncio.vendedor_id == current_user.id:
-        raise HTTPException(status_code=400, detail="Você não pode comprar o seu próprio anúncio.")
+    try:
+        resultado = crud.criar_pedido_pix(db, anuncio_id=projeto_id, comprador_id=current_user.id)
+    except crud.CheckoutRecusado as e:
+        raise HTTPException(status_code=e.status_http, detail=e.mensagem)
 
-    resultado = crud.criar_cobranca_pix(db, projeto_id=projeto_id, cliente_id=current_user.id)
-    if not resultado:
-        raise HTTPException(status_code=404, detail="Projeto não encontrado ou não está mais disponível.")
-
-    projeto = resultado["projeto"]
+    pedido = resultado["pedido"]
     return schemas.PixCobranca(
-        projeto_id=projeto.id,
-        valor=projeto.valor,
-        pix_txid=projeto.pix_txid,
-        pix_copia_cola=projeto.pix_copia_cola,
+        pedido_id=pedido.id,
+        projeto_id=pedido.anuncio_id,
+        valor=centavos_para_reais(pedido.valor_centavos),
+        valor_centavos=pedido.valor_centavos,
+        pix_txid=pedido.pix_txid,
+        pix_copia_cola=pedido.pix_copia_cola,
         qr_code_base64=resultado["qr_code_base64"],
-        status=projeto.status,
+        status=pedido.status.value,
     )
 
-@app.post("/projetos/{projeto_id}/pix/confirmar", tags=["Escrow / Pix"])
+@app.post("/pedidos/{pedido_id}/pix/confirmar", tags=["Escrow / Pix"])
 def confirmar_pagamento_pix(
-    projeto_id: int,
+    pedido_id: int,
     current_user: models.Usuario = Depends(security.get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -246,40 +278,45 @@ def confirmar_pagamento_pix(
     Botão "Já paguei" do frontend: simula o webhook que um gateway de
     pagamento de verdade mandaria quando o Pix fosse compensado.
     """
-    projeto = crud.confirmar_pagamento_pix(db, projeto_id=projeto_id, cliente_id=current_user.id)
-    if not projeto:
+    pedido = crud.confirmar_pagamento_pix(db, pedido_id=pedido_id, comprador_id=current_user.id)
+    if not pedido:
         raise HTTPException(
             status_code=404,
             detail="Cobrança Pix não encontrada, já paga, ou não pertence a você.",
         )
     return {
-        "status": "pagamento_retido",
-        "codigo_verificacao": projeto.codigo_verificacao,
-        "mensagem": f"PAGAMENTO RETIDO: Use o código {projeto.codigo_verificacao} para liberar após receber o produto.",
+        "pedido_id": pedido.id,
+        "status": pedido.status.value,
+        "codigo_verificacao": pedido.codigo_verificacao,
+        "mensagem": f"PAGAMENTO RETIDO: Use o código {pedido.codigo_verificacao} para liberar após receber o produto.",
     }
 
-@app.post("/projetos/{projeto_id}/liberar/", response_model=schemas.ProjetoLiberado, tags=["Escrow / Pix"])
+@app.post("/pedidos/{pedido_id}/liberar/", response_model=schemas.PedidoLiberado, tags=["Escrow / Pix"])
 def liberar_pagamento(
-    projeto_id: int,
+    pedido_id: int,
     dados: schemas.ValidarCodigo,
     current_user: models.Usuario = Depends(security.get_current_user),
     db: Session = Depends(get_db),
 ):
     """
     O comprador confirma que recebeu o produto/serviço digitando o código
-    de verificação. Só o comprador do projeto pode liberar o pagamento
+    de verificação. Só o comprador do pedido pode liberar o pagamento
     retido para o vendedor.
     """
-    projeto = crud.get_projeto_by_id(db, projeto_id)
-    if not projeto:
-        raise HTTPException(status_code=404, detail="Projeto não encontrado.")
-    if projeto.cliente_id != current_user.id:
+    pedido = crud.get_pedido_by_id(db, pedido_id)
+    if not pedido:
+        raise HTTPException(status_code=404, detail="Pedido não encontrado.")
+    if pedido.comprador_id != current_user.id:
         raise HTTPException(status_code=403, detail="Só o comprador pode liberar este pagamento.")
 
-    projeto_liberado = crud.validar_entrega_e_liberar(db, projeto_id=projeto_id, codigo=dados.codigo)
-    if not projeto_liberado:
+    liberado = crud.validar_entrega_e_liberar(db, pedido_id=pedido_id, codigo=dados.codigo)
+    if not liberado:
         raise HTTPException(status_code=400, detail="Código de verificação inválido.")
-    return projeto_liberado
+    return schemas.PedidoLiberado(
+        id=liberado.id, projeto_id=liberado.anuncio_id, titulo=liberado.anuncio.titulo,
+        valor=centavos_para_reais(liberado.valor_centavos), valor_centavos=liberado.valor_centavos,
+        status=liberado.status.value, conteudo_digital=liberado.anuncio.conteudo_digital,
+    )
 
 @app.get("/health")
 def healthcheck():

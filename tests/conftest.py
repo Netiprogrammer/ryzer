@@ -1,11 +1,18 @@
-import pytest
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
-from fastapi.testclient import TestClient
+import os
 
-from backend.main import app
-from backend.database import Base, get_db
+# Os testes usam um banco SQLite em memória por teste (fixture abaixo); a
+# subida da aplicação não deve migrar/semear o banco "de verdade".
+os.environ["PREPARAR_BANCO_NO_STARTUP"] = "false"
+os.environ.setdefault("SECRET_KEY", "chave-so-para-testes")
+
+import pytest  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+from sqlalchemy import create_engine  # noqa: E402
+from sqlalchemy.orm import sessionmaker  # noqa: E402
+from sqlalchemy.pool import StaticPool  # noqa: E402
+
+from backend.database import Base, get_db  # noqa: E402
+from backend.main import app  # noqa: E402
 
 
 @pytest.fixture()

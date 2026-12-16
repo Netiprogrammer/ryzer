@@ -1,0 +1,25 @@
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+extend-exclude = ["backend/migrations/script.py.mako"]
+
+[tool.ruff.lint]
+# E/W: estilo básico, F: erros reais (variável não usada, import faltando),
+# I: ordem dos imports, B: armadilhas comuns, UP: sintaxe moderna.
+select = ["E", "W", "F", "I", "B", "UP"]
+ignore = [
+    "E501",   # linhas longas: o formatador cuida; comentários didáticos podem passar
+    "B008",   # Depends(...) em parâmetros é o padrão do FastAPI
+    "B904",   # raise HTTPException dentro de except é intencional nas rotas
+    "UP006", "UP007", "UP035", "UP045",  # mantém Optional/List: o código já usa assim
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["backend", "tests"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = [
+    "ignore::DeprecationWarning:starlette.*",
+    "ignore:Using `httpx` with `starlette.testclient`",
+]

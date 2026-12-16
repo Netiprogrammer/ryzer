@@ -1,23 +1,65 @@
 import enum
 from datetime import datetime
-from sqlalchemy import Column, Integer, String, Float, DateTime, Enum as SQLEnum, ForeignKey
+
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    Column,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+)
+from sqlalchemy import (
+    Enum as SQLEnum,
+)
 from sqlalchemy.orm import relationship
+
 from .database import Base
 
 # =========================================================
-# BLOCO 1: STATUS DO PROJETO (REGRAS DO ESCROW)
+# BLOCO 1: STATUS DO PEDIDO (REGRAS DO ESCROW)
 # =========================================================
 
-class StatusProjeto(enum.Enum):
+class StatusPedido(enum.Enum):
     """
-    Aqui eu defino os estados do anúncio. É fundamental para garantir 
-    que o banco não aceite qualquer texto e que o fluxo de segurança seja seguido.
+    Estados de um PEDIDO (uma compra). O anúncio em si não tem mais esses
+    estados: ele só fica ativo/inativo e tem estoque. Assim um mesmo anúncio
+    pode ser vendido várias vezes, e cada venda tem o seu próprio escrow.
     """
-    ABERTO = "aberto"              # O anúncio está na vitrine, esperando interessado.
-    AGUARDANDO_PAGAMENTO = "aguardando_pagamento"  # Pix gerado, esperando confirmação do pagamento.
-    PAGAMENTO_RETIDO = "pagamento_retido"  # O comprador pagou, mas o dinheiro está travado comigo (Ryzer).
-    FINALIZADO = "finalizado"      # O código bateu, o vendedor recebeu e o conteúdo foi entregue.
-    CANCELADO = "cancelado"        # Deu algum problema e a transação foi desfeita.
+    AGUARDANDO_PAGAMENTO = "aguardando_pagamento"  # Pix gerado, esperando confirmação.
+    PAGAMENTO_RETIDO = "pagamento_retido"          # Comprador pagou; o dinheiro está travado com o Ryzer.
+    FINALIZADO = "finalizado"                      # Comprador confirmou o recebimento; vendedor recebeu.
+    CANCELADO = "cancelado"                        # Transação desfeita.
+
+
+# Transições permitidas da máquina de estados do escrow. Qualquer mudança de
+# status passa por crud._transicionar, que consulta este mapa: assim não
+# existe caminho "escondido" (ex.: ir de aguardando direto para finalizado).
+TRANSICOES_PERMITIDAS: dict[StatusPedido, set[StatusPedido]] = {
+    StatusPedido.AGUARDANDO_PAGAMENTO: {StatusPedido.PAGAMENTO_RETIDO, StatusPedido.CANCELADO},
+    StatusPedido.PAGAMENTO_RETIDO: {StatusPedido.FINALIZADO, StatusPedido.CANCELADO},
+    StatusPedido.FINALIZADO: set(),
+    StatusPedido.CANCELADO: set(),
+}
+
+
+def _status_enum(nome: str) -> SQLEnum:
+    """
+    Guarda o status como texto ('pagamento_retido') com uma CHECK constraint,
+    em vez de um tipo ENUM nativo do Postgres. Motivo: adicionar um estado
+    novo (ex.: 'em_disputa', na Fase 2) vira só uma migração simples, sem o
+    ALTER TYPE do Postgres, e o mesmo schema funciona no SQLite dos testes.
+    """
+    return SQLEnum(
+        StatusPedido,
+        name=nome,
+        native_enum=False,
+        create_constraint=True,
+        length=30,
+        values_callable=lambda e: [m.value for m in e],
+    )
+
 
 # =========================================================
 # BLOCO 2: TABELA DE USUÁRIOS
@@ -26,66 +68,113 @@ class StatusProjeto(enum.Enum):
 class Usuario(Base):
     """
     Aqui eu guardo todo mundo: quem compra e quem vende.
-    Um mesmo usuário pode ser vendedor em um projeto e cliente em outro.
+    Um mesmo usuário pode ser vendedor em um anúncio e comprador em outro.
     """
     __tablename__ = "usuarios"
 
     id = Column(Integer, primary_key=True, index=True)
     nome = Column(String, nullable=False)
     email = Column(String, unique=True, index=True, nullable=False)
-    
+
     # IMPORTANTE: Nunca guardo senha pura, apenas o hash gerado no security.py
-    senha_hash = Column(String, nullable=False) 
+    senha_hash = Column(String, nullable=False)
 
-    # Crio conexões para facilitar a busca: 
-    # Posso perguntar ao usuário: "Quais projetos você está comprando?" ou "O que você está vendendo?"
-    projetos_como_cliente = relationship("Projeto", foreign_keys="[Projeto.cliente_id]", back_populates="cliente")
-    projetos_como_vendedor = relationship("Projeto", foreign_keys="[Projeto.vendedor_id]", back_populates="vendedor")
+    anuncios = relationship("Anuncio", back_populates="vendedor")
+    compras = relationship("Pedido", foreign_keys="[Pedido.comprador_id]", back_populates="comprador")
+
 
 # =========================================================
-# BLOCO 3: TABELA DE PROJETOS (O CORAÇÃO DO RYZER)
+# BLOCO 3: ANÚNCIOS (O QUE ESTÁ À VENDA)
 # =========================================================
 
-
-
-class Projeto(Base):
+class Anuncio(Base):
     """
-    Essa é a tabela principal. Ela controla desde o anúncio até a entrega final.
-    É aqui que o sistema de Escrow (dinheiro retido) acontece.
+    O produto na vitrine. Antes, anúncio e venda eram a mesma linha (tabela
+    'projetos'): cada anúncio só podia ser vendido uma vez e não sobrava
+    histórico. Agora o anúncio tem estoque e cada compra vira um Pedido.
     """
-    __tablename__ = "projetos"
+    __tablename__ = "anuncios"
+    __table_args__ = (
+        CheckConstraint("preco_centavos > 0", name="ck_anuncios_preco_positivo"),
+        CheckConstraint("estoque >= 0", name="ck_anuncios_estoque_nao_negativo"),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
+    vendedor_id = Column(Integer, ForeignKey("usuarios.id"), nullable=False, index=True)
     titulo = Column(String, index=True, nullable=False)
-    valor = Column(Float, nullable=False)
     categoria = Column(String, nullable=False, default="geral")
 
-    # CHAVES ESTRANGEIRAS: Ligam o projeto aos donos dele
-    # cliente_id começa vazio (null) porque no início só temos o vendedor.
-    cliente_id = Column(Integer, ForeignKey("usuarios.id"), nullable=True)
-    vendedor_id = Column(Integer, ForeignKey("usuarios.id"), nullable=False)
-    
-    # CONTROLE DE ESTADO
-    status = Column(SQLEnum(StatusProjeto), default=StatusProjeto.ABERTO)
-    data_criacao = Column(DateTime, default=datetime.now)
-    
-    # SEGURANÇA E ENTREGA
-    # valor_no_escrow: Guarda o valor que está "congelado" durante a negociação.
-    valor_no_escrow = Column(Float, default=0.0)
-    
-    # conteudo_digital: É o prêmio! O link ou texto que só será liberado no status FINALIZADO.
-    conteudo_digital = Column(String, nullable=True) 
-    
-    # codigo_verificacao: O segredo de 6 dígitos que gera a confiança entre as partes.
-    codigo_verificacao = Column(String(6), nullable=True)
+    # Preço em CENTAVOS (inteiro). Veja backend/dinheiro.py.
+    preco_centavos = Column(Integer, nullable=False)
 
-    # PIX (simulado): guardo o "copia e cola" e um id de transação fake,
-    # gerados quando o comprador inicia o checkout. Não é um Pix de verdade,
-    # nenhum dinheiro real circula aqui — é só pra simular a experiência.
-    pix_txid = Column(String, nullable=True)
+    # Quantas unidades ainda podem ser vendidas. O checkout reserva uma
+    # unidade (estoque - 1) dentro de uma transação com lock na linha.
+    estoque = Column(Integer, nullable=False, default=1)
+    ativo = Column(Boolean, nullable=False, default=True)
+
+    # O que o comprador recebe (link, chave, instruções). Só é exibido para
+    # quem comprou, e só depois que o pagamento é liberado.
+    conteudo_digital = Column(String, nullable=True)
+    criado_em = Column(DateTime, default=datetime.now, nullable=False)
+
+    vendedor = relationship("Usuario", back_populates="anuncios")
+    pedidos = relationship("Pedido", back_populates="anuncio")
+
+
+# =========================================================
+# BLOCO 4: PEDIDOS (CADA COMPRA, COM SEU PRÓPRIO ESCROW)
+# =========================================================
+
+class Pedido(Base):
+    __tablename__ = "pedidos"
+    __table_args__ = (
+        CheckConstraint("valor_centavos > 0", name="ck_pedidos_valor_positivo"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    anuncio_id = Column(Integer, ForeignKey("anuncios.id"), nullable=False, index=True)
+    comprador_id = Column(Integer, ForeignKey("usuarios.id"), nullable=False, index=True)
+    # Copiado do anúncio: consultas de vendas/ranking por vendedor não
+    # precisam de JOIN com anúncios.
+    vendedor_id = Column(Integer, ForeignKey("usuarios.id"), nullable=False, index=True)
+
+    # Preço congelado no momento da compra: se o vendedor mudar o preço do
+    # anúncio depois, o pedido continua com o valor que o comprador aceitou.
+    valor_centavos = Column(Integer, nullable=False)
+
+    status = Column(_status_enum("ck_pedidos_status"), nullable=False,
+                    default=StatusPedido.AGUARDANDO_PAGAMENTO, index=True)
+
+    # PIX (simulado): nenhum dinheiro real circula. O txid é único para que,
+    # na Fase 2, o webhook do "gateway" ache o pedido de forma idempotente.
+    pix_txid = Column(String(64), unique=True, nullable=True)
     pix_copia_cola = Column(String, nullable=True)
 
-    # RELACIONAMENTOS INVERSOS: 
-    # Permitem que, ao carregar um Projeto, eu já tenha os dados do Vendedor e do Cliente na mão.
-    cliente = relationship("Usuario", foreign_keys=[cliente_id], back_populates="projetos_como_cliente")
-    vendedor = relationship("Usuario", foreign_keys=[vendedor_id], back_populates="projetos_como_vendedor")
+    # Segredo de 6 dígitos que o comprador usa para liberar o pagamento.
+    codigo_verificacao = Column(String(6), nullable=True)
+
+    criado_em = Column(DateTime, default=datetime.now, nullable=False)
+    atualizado_em = Column(DateTime, default=datetime.now, onupdate=datetime.now, nullable=False)
+
+    anuncio = relationship("Anuncio", back_populates="pedidos")
+    comprador = relationship("Usuario", foreign_keys=[comprador_id], back_populates="compras")
+    vendedor = relationship("Usuario", foreign_keys=[vendedor_id])
+    eventos = relationship("PedidoEvento", back_populates="pedido", order_by="PedidoEvento.id")
+
+
+class PedidoEvento(Base):
+    """
+    Histórico (trilha de auditoria) de cada mudança de status de um pedido:
+    de onde veio, para onde foi, quem fez e quando. É também a base para a
+    arquitetura orientada a eventos das próximas fases.
+    """
+    __tablename__ = "pedido_eventos"
+
+    id = Column(Integer, primary_key=True)
+    pedido_id = Column(Integer, ForeignKey("pedidos.id"), nullable=False, index=True)
+    de_status = Column(String(30), nullable=True)  # None = pedido acabou de nascer
+    para_status = Column(String(30), nullable=False)
+    ator_id = Column(Integer, ForeignKey("usuarios.id"), nullable=True)
+    criado_em = Column(DateTime, default=datetime.now, nullable=False)
+
+    pedido = relationship("Pedido", back_populates="eventos")

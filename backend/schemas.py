@@ -1,8 +1,11 @@
 import re
-from pydantic import BaseModel, ConfigDict, Field, field_validator
 from datetime import datetime
 from enum import Enum
-from typing import Optional, List, Literal
+from typing import List, Literal, Optional
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from backend.dinheiro import VALOR_MAX_REAIS, reais_para_centavos
 
 # Categorias que a vitrine conhece (o front tem um ícone por categoria).
 # "geral" é o valor padrão antigo, mantido pra não quebrar anúncios existentes.
@@ -16,18 +19,14 @@ _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 SENHA_MIN, SENHA_MAX = 6, 72
 
 # Teto de preço: evita valores como 1e308 que estouram a formatação/contas.
-VALOR_MAX = 1_000_000
+VALOR_MAX = VALOR_MAX_REAIS
 
 # =========================================================
 # BLOCO 1: OPÇÕES PADRONIZADAS (ENUM)
 # =========================================================
 
-class StatusProjetoSchema(str, Enum):
-    """
-    Aqui eu travo as opções de status. Assim o sistema só aceita 
-    esses 4 estados e a gente não corre o risco de ter erros de digitação.
-    """
-    ABERTO = "aberto"
+class StatusPedidoSchema(str, Enum):
+    """Estados de um pedido (espelho de models.StatusPedido para a API)."""
     AGUARDANDO_PAGAMENTO = "aguardando_pagamento"
     PAGAMENTO_RETIDO = "pagamento_retido"
     FINALIZADO = "finalizado"
@@ -87,29 +86,25 @@ class Usuario(UsuarioBase):
     model_config = ConfigDict(from_attributes=True)
 
 # =========================================================
-# BLOCO 3: CONTRATOS DE PROJETOS E ESCROW
+# BLOCO 3: CONTRATOS DE ANÚNCIOS ("projetos" na URL, por compatibilidade)
 # =========================================================
+# Dinheiro: na API o valor continua em reais ("valor": 19.9), para não
+# quebrar quem já consome a API. Por dentro tudo é centavos (int) — veja
+# backend/dinheiro.py. As respostas também trazem "valor_centavos", que é o
+# campo exato e o recomendado para novos clientes.
 
-class ProjetoBase(BaseModel):
-    # Campos que aparecem tanto no anúncio quanto na venda
-    # Aqui (base, que também é usada nas RESPOSTAS) fica tudo permissivo de
-    # propósito: se um anúncio antigo do banco tiver, por exemplo, uma
-    # categoria que não existe mais, a vitrine não pode quebrar por isso.
-    # As regras estritas valem só na ENTRADA, em ProjetoCreate.
-    titulo: str
-    valor: float
-    categoria: str = "geral"
+ESTOQUE_MAX = 10_000
 
-class ProjetoCreate(ProjetoBase):
-    # Quando o vendedor cria o anúncio, ele já define o que vai ser entregue (link/curso).
-    # Não peço mais vendedor_id aqui: quem cria o anúncio é sempre o usuário
-    # autenticado (pego do token), nunca um valor que o cliente poderia forjar.
+
+class ProjetoCreate(BaseModel):
+    """Entrada para publicar um anúncio. O vendedor é sempre o usuário do token."""
     titulo: str = Field(min_length=3, max_length=120)
     # allow_inf_nan=False barra NaN/Infinity (o JSON do Python aceita esses
     # literais); gt=0 barra preço zero/negativo; le=VALOR_MAX barra 1e308.
     valor: float = Field(gt=0, le=VALOR_MAX, allow_inf_nan=False)
     categoria: Categoria = "geral"
     conteudo_digital: str = Field(min_length=1, max_length=2000)
+    estoque: int = Field(1, ge=1, le=ESTOQUE_MAX)
 
     @field_validator("titulo", "conteudo_digital")
     @classmethod
@@ -119,58 +114,100 @@ class ProjetoCreate(ProjetoBase):
             raise ValueError("Campo não pode ficar em branco.")
         return v
 
-class Projeto(ProjetoBase):
-    # Esse é o objeto completo que circula no sistema
+    @field_validator("valor")
+    @classmethod
+    def _no_maximo_dois_decimais(cls, v: float) -> float:
+        # Recusa 10.999 em vez de arredondar em silêncio para 11,00.
+        reais_para_centavos(v)
+        return v
+
+    @property
+    def preco_centavos(self) -> int:
+        return reais_para_centavos(self.valor)
+
+
+class ProjetoVitrine(BaseModel):
+    """
+    O que qualquer visitante pode ver de um anúncio. De propósito não inclui
+    conteúdo digital nem dados de compradores.
+    """
     id: int
+    titulo: str
+    valor: float
+    valor_centavos: int
+    categoria: str
+    estoque: int
     vendedor_id: int
-    status: StatusProjetoSchema
-    # Ajustei o nome pra 'data_criacao' pra bater com o nosso banco de dados
+    vendedor_nome: str
     data_criacao: Optional[datetime] = None
-    valor_no_escrow: float
-    cliente_id: Optional[int] = None
 
-    model_config = ConfigDict(from_attributes=True)
 
-class ProjetoLiberado(Projeto):
-    # Só uso esse esquema quando o pagamento foi confirmado.
-    # Aí eu libero o campo 'conteudo_digital' pro comprador ver.
-    conteudo_digital: str
+class AnuncioDoVendedor(BaseModel):
+    """Visão do próprio vendedor sobre um anúncio seu (painel)."""
+    id: int
+    titulo: str
+    valor: float
+    valor_centavos: int
+    categoria: str
+    estoque: int
+    ativo: bool
+    vendas_finalizadas: int
+    em_escrow: int
+    aguardando_pagamento: int
+    data_criacao: Optional[datetime] = None
 
-class PedidoComprador(Projeto):
-    """
-    Variante do Projeto usada SÓ na rota "/usuarios/{id}/pedidos" (que já
-    confere que quem pergunta é o próprio dono do pedido). Expõe o código
-    de liberação do escrow pro comprador conseguir ver de novo sempre que
-    quiser, sem depender de ter guardado o toast do momento da confirmação.
-
-    Importante: NUNCA usar esse esquema na listagem pública de projetos
-    ("/projetos/") — lá o código vazaria pra qualquer pessoa.
-
-    O 'conteudo_digital' (o que o comprador de fato comprou) também só sai
-    aqui, e só depois que o pagamento é liberado (status "finalizado") — a
-    rota em main.py zera o campo nos outros status. Sem isso, o comprador
-    só via o conteúdo uma única vez, na resposta de "/liberar/", e perdia
-    o acesso se fechasse a tela.
-    """
-    codigo_verificacao: Optional[str] = None
-    conteudo_digital: Optional[str] = None
 
 # =========================================================
-# BLOCO 3.1: PIX (SIMULADO)
+# BLOCO 3.1: PEDIDOS, PIX (SIMULADO) E ESCROW
 # =========================================================
 
 class PixCobranca(BaseModel):
     """
-    O que devolvo quando o comprador inicia o checkout: os dados pra ele
-    "pagar" (QR code + copia-e-cola). É tudo simulado — nenhum dinheiro
-    real circula, não tem gateway de pagamento por trás.
+    O que devolvo quando o comprador inicia o checkout: o pedido criado e os
+    dados pra ele "pagar" (QR code + copia-e-cola). É tudo simulado — nenhum
+    dinheiro real circula, não tem gateway de pagamento por trás.
     """
+    pedido_id: int
     projeto_id: int
     valor: float
+    valor_centavos: int
     pix_txid: str
     pix_copia_cola: str
     qr_code_base64: str
-    status: StatusProjetoSchema
+    status: StatusPedidoSchema
+
+
+class PedidoComprador(BaseModel):
+    """
+    Um pedido visto pelo próprio comprador ("/usuarios/{id}/pedidos", que
+    confere que quem pergunta é o dono). Traz o código de liberação do escrow
+    e o Pix pendente, para ele conseguir pagar/liberar depois.
+
+    O 'conteudo_digital' só é preenchido depois que o pagamento é liberado
+    (status "finalizado") — antes disso o escrow não faria sentido.
+    """
+    id: int
+    projeto_id: int
+    titulo: str
+    valor: float
+    valor_centavos: int
+    status: StatusPedidoSchema
+    codigo_verificacao: Optional[str] = None
+    pix_copia_cola: Optional[str] = None
+    conteudo_digital: Optional[str] = None
+    data_criacao: Optional[datetime] = None
+
+
+class PedidoLiberado(BaseModel):
+    """Resposta da liberação do pagamento: o comprador recebe o conteúdo."""
+    id: int
+    projeto_id: int
+    titulo: str
+    valor: float
+    valor_centavos: int
+    status: StatusPedidoSchema
+    conteudo_digital: Optional[str] = None
+
 
 # =========================================================
 # BLOCO 4: VALIDAÇÃO DE SEGURANÇA
@@ -178,24 +215,10 @@ class PixCobranca(BaseModel):
 
 class ValidarCodigo(BaseModel):
     """
-    Esse é o contrato para a liberação: o vendedor precisa 
+    Esse é o contrato para a liberação: o comprador precisa
     enviar exatamente um campo chamado 'codigo' com os 6 dígitos.
     """
     codigo: str = Field(min_length=1, max_length=32)
-
-# --- VITRINE PÚBLICA -------------------------------------------------------
-# O que qualquer visitante pode ver de um anúncio aberto. De propósito não
-# inclui cliente_id, conteúdo digital nem código (nada de dado privado).
-class ProjetoVitrine(BaseModel):
-    id: int
-    titulo: str
-    valor: float
-    categoria: str
-    vendedor_id: int
-    vendedor_nome: str
-    data_criacao: Optional[datetime] = None
-
-    model_config = ConfigDict(from_attributes=True)
 
 
 class ResultadoBusca(BaseModel):
