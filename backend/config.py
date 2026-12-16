@@ -35,11 +35,24 @@ class Settings(BaseSettings):
     # de demonstração. Os testes desligam isso (usam um banco em memória).
     PREPARAR_BANCO_NO_STARTUP: bool = True
 
+    # ---- Prazos do escrow (Fase 2) ----
+    # Pix não pago dentro deste prazo é cancelado e a unidade volta ao estoque.
+    PIX_EXPIRA_MINUTOS: int = 30
+    # Depois de pago, o comprador tem este prazo para liberar o pagamento ou
+    # abrir uma disputa. Passado o prazo sem nenhum dos dois, o pagamento é
+    # liberado automaticamente ao vendedor (como nos grandes marketplaces).
+    LIBERACAO_AUTOMATICA_DIAS: int = 7
+    # Processador de prazos em segundo plano (expira Pix e libera pagamentos
+    # vencidos). Intervalo entre varreduras, em segundos.
+    PROCESSAR_PRAZOS_EM_SEGUNDO_PLANO: bool = True
+    PRAZOS_INTERVALO_SEGUNDOS: int = 60
+
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24
 
 
 settings = Settings()
+
 
 # model_fields_set só contém os campos que vieram de uma fonte real (env var
 # ou .env) — um valor puramente default (como o secrets.token_hex acima) não

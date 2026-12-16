@@ -1,14 +1,19 @@
 import base64
 import secrets
 import uuid
+from collections import Counter
+from contextlib import contextmanager
+from datetime import datetime, timedelta
 from io import BytesIO
 
 import qrcode
-from sqlalchemy import case, func, select
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy import case, func, or_, select, text, update
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from backend import models, schemas, security
+from backend.config import settings
 from backend.dinheiro import centavos_para_reais
+from backend.tempo import agora_utc
 
 StatusPedido = models.StatusPedido
 
@@ -175,14 +180,14 @@ def anuncios_do_vendedor(db: Session, vendedor_id: int) -> list[schemas.AnuncioD
     """
     A, P = models.Anuncio, models.Pedido
 
-    def contar(status):
-        return func.coalesce(func.sum(case((P.status == status, 1), else_=0)), 0)
+    def contar(*status):
+        return func.coalesce(func.sum(case((P.status.in_(status), 1), else_=0)), 0)
 
     linhas = (
         db.query(
             A,
             contar(StatusPedido.FINALIZADO),
-            contar(StatusPedido.PAGAMENTO_RETIDO),
+            contar(StatusPedido.PAGAMENTO_RETIDO, StatusPedido.EM_DISPUTA),
             contar(StatusPedido.AGUARDANDO_PAGAMENTO),
         )
         .outerjoin(P, P.anuncio_id == A.id)
@@ -207,11 +212,45 @@ def anuncios_do_vendedor(db: Session, vendedor_id: int) -> list[schemas.AnuncioD
 # PEDIDOS: MÁQUINA DE ESTADOS DO ESCROW
 # =========================================================
 
-def _transicionar(db: Session, pedido: models.Pedido, novo: StatusPedido, ator_id: int | None):
+class AcaoRecusada(Exception):
+    """Ação sobre um pedido que não pode acontecer; a mensagem é exibível ao usuário."""
+
+    def __init__(self, mensagem: str, status_http: int):
+        super().__init__(mensagem)
+        self.mensagem = mensagem
+        self.status_http = status_http
+
+
+# Nome antigo (Fase 1), mantido para quem já importava.
+CheckoutRecusado = AcaoRecusada
+
+MAX_PEDIDOS_PENDENTES = 5
+NAO_ENCONTRADO = "Pedido não encontrado."
+
+
+def _agora() -> datetime:
+    return agora_utc()
+
+
+# Papéis de quem age num pedido (gravados em pedido_eventos.ator_papel).
+COMPRADOR, VENDEDOR, SISTEMA, MEDIACAO = "comprador", "vendedor", "sistema", "mediacao"
+
+
+def _transicionar(
+    db: Session,
+    pedido: models.Pedido,
+    novo: StatusPedido,
+    ator_id: int | None,
+    papel: str,
+    motivo: str | None = None,
+):
     """
     ÚNICO lugar que muda o status de um pedido. Confere se a transição é
     permitida (models.TRANSICOES_PERMITIDAS) e grava o evento no histórico,
     na mesma transação da mudança — ou acontecem os dois, ou nenhum.
+    ator_id None significa "o próprio sistema" (ex.: prazo vencido).
+    O papel de quem agiu é informado por quem chama (cada ação sabe quem a
+    executa) e gravado no evento.
     """
     atual = pedido.status
     # Um pedido novo só pode nascer aguardando pagamento.
@@ -225,7 +264,22 @@ def _transicionar(db: Session, pedido: models.Pedido, novo: StatusPedido, ator_i
         de_status=atual.value if atual is not None else None,
         para_status=novo.value,
         ator_id=ator_id,
+        ator_papel=papel,
+        motivo=motivo,
     ))
+
+
+def _devolver_estoque(db: Session, anuncio_id: int) -> None:
+    """
+    Devolve uma unidade ao anúncio com um UPDATE atômico (estoque = estoque + 1)
+    feito pelo próprio banco: não depende de o anúncio estar carregado nem de
+    lock, e duas devoluções simultâneas nunca se perdem.
+    """
+    db.execute(
+        update(models.Anuncio)
+        .where(models.Anuncio.id == anuncio_id)
+        .values(estoque=models.Anuncio.estoque + 1)
+    )
 
 
 def _gerar_copia_cola_pix(valor_centavos: int, txid: str) -> str:
@@ -248,23 +302,13 @@ def _gerar_qr_code_base64(payload: str) -> str:
     return base64.b64encode(buffer.getvalue()).decode("ascii")
 
 
-MAX_PEDIDOS_PENDENTES = 5
-
-
-class CheckoutRecusado(Exception):
-    """Checkout não pode acontecer; a mensagem é exibível ao usuário."""
-
-    def __init__(self, mensagem: str, status_http: int):
-        super().__init__(mensagem)
-        self.mensagem = mensagem
-        self.status_http = status_http
-
-
 def criar_pedido_pix(db: Session, anuncio_id: int, comprador_id: int) -> dict:
     """
     Início do checkout: com o anúncio TRAVADO (SELECT ... FOR UPDATE), confere
     se ainda há estoque, reserva uma unidade e cria o pedido aguardando o Pix.
     O lock impede que dois compradores simultâneos levem a última unidade.
+    A reserva vale até pix_expira_em; depois disso o processador de prazos
+    cancela o pedido e devolve a unidade.
     """
     stmt = (
         select(models.Anuncio).where(models.Anuncio.id == anuncio_id).with_for_update()
@@ -275,24 +319,25 @@ def criar_pedido_pix(db: Session, anuncio_id: int, comprador_id: int) -> dict:
     anuncio = db.execute(stmt).scalar_one_or_none()
 
     if not anuncio:
-        raise CheckoutRecusado("Anúncio não encontrado.", 404)
+        raise AcaoRecusada("Anúncio não encontrado.", 404)
     if anuncio.vendedor_id == comprador_id:
         # Ninguém compra o próprio anúncio (senão dava pra "vender" pra si
         # mesmo e inflar o saldo/itens vendidos sem comprador de verdade).
-        raise CheckoutRecusado("Você não pode comprar o seu próprio anúncio.", 400)
+        raise AcaoRecusada("Você não pode comprar o seu próprio anúncio.", 400)
     if not anuncio.ativo or anuncio.estoque <= 0:
-        raise CheckoutRecusado("Este anúncio não está mais disponível.", 409)
+        raise AcaoRecusada("Este anúncio não está mais disponível.", 409)
 
-    # Enquanto o Pix não expira (Fase 2), cada pedido pendente segura uma
-    # unidade do estoque. O limite impede um único comprador de "reservar"
-    # o estoque inteiro de um anúncio sem pagar.
+    # Cada Pix pendente segura uma unidade do estoque até expirar. O limite
+    # impede um único comprador de "reservar" o estoque inteiro sem pagar.
+    agora = _agora()
     pendentes = db.query(models.Pedido).filter(
         models.Pedido.comprador_id == comprador_id,
         models.Pedido.status == StatusPedido.AGUARDANDO_PAGAMENTO,
+        or_(models.Pedido.pix_expira_em.is_(None), models.Pedido.pix_expira_em > agora),
     ).count()
     if pendentes >= MAX_PEDIDOS_PENDENTES:
-        raise CheckoutRecusado(
-            f"Você já tem {pendentes} Pix pendentes. Pague ou aguarde antes de gerar outro.", 429
+        raise AcaoRecusada(
+            f"Você já tem {pendentes} Pix pendentes. Pague ou cancele antes de gerar outro.", 429
         )
 
     anuncio.estoque -= 1
@@ -304,9 +349,10 @@ def criar_pedido_pix(db: Session, anuncio_id: int, comprador_id: int) -> dict:
         valor_centavos=anuncio.preco_centavos,
         pix_txid=txid,
         pix_copia_cola=_gerar_copia_cola_pix(anuncio.preco_centavos, txid),
+        pix_expira_em=agora + timedelta(minutes=settings.PIX_EXPIRA_MINUTOS),
     )
     db.add(pedido)
-    _transicionar(db, pedido, StatusPedido.AGUARDANDO_PAGAMENTO, ator_id=comprador_id)
+    _transicionar(db, pedido, StatusPedido.AGUARDANDO_PAGAMENTO, ator_id=comprador_id, papel=COMPRADOR)
     db.commit()
     db.refresh(pedido)
     return {"pedido": pedido, "qr_code_base64": _gerar_qr_code_base64(pedido.pix_copia_cola)}
@@ -330,34 +376,61 @@ def _pedido_travado(db: Session, pedido_id: int) -> models.Pedido | None:
     return db.execute(stmt).scalar_one_or_none()
 
 
-def confirmar_pagamento_pix(db: Session, pedido_id: int, comprador_id: int):
+def _pedido_do_comprador(db: Session, pedido_id: int, comprador_id: int) -> models.Pedido:
+    """Pedido travado que pertence ao comprador; senão, 404 (não revela que existe)."""
+    pedido = _pedido_travado(db, pedido_id)
+    if not pedido or pedido.comprador_id != comprador_id:
+        raise AcaoRecusada(NAO_ENCONTRADO, 404)
+    return pedido
+
+
+def _pix_vencido(pedido: models.Pedido, agora: datetime) -> bool:
+    return pedido.pix_expira_em is not None and pedido.pix_expira_em <= agora
+
+
+def _expirar(db: Session, pedido: models.Pedido) -> None:
+    _transicionar(db, pedido, StatusPedido.CANCELADO, ator_id=None, papel=SISTEMA, motivo="pix_expirado")
+    _devolver_estoque(db, pedido.anuncio_id)
+
+
+def confirmar_pagamento_pix(db: Session, pedido_id: int, comprador_id: int) -> models.Pedido:
     """
     Simula a confirmação do gateway de pagamento (o "Já paguei" do
-    frontend). Só confirma se quem está pagando é o dono do pedido, e só se
-    o pedido ainda estiver aguardando.
+    frontend). Só confirma se quem está pagando é o dono do pedido, se o
+    pedido ainda estiver aguardando e se o Pix não tiver vencido.
     """
-    pedido = _pedido_travado(db, pedido_id)
-    if (
-        not pedido
-        or pedido.comprador_id != comprador_id
-        or pedido.status != StatusPedido.AGUARDANDO_PAGAMENTO
-    ):
-        return None
+    pedido = _pedido_do_comprador(db, pedido_id, comprador_id)
+    if pedido.status != StatusPedido.AGUARDANDO_PAGAMENTO:
+        raise AcaoRecusada("Este Pix não está mais aguardando pagamento.", 409)
 
-    _transicionar(db, pedido, StatusPedido.PAGAMENTO_RETIDO, ator_id=comprador_id)
+    agora = _agora()
+    if _pix_vencido(pedido, agora):
+        # O processador de prazos faria isso no próximo minuto; fazemos já,
+        # para o comprador não "pagar" uma reserva que já não vale.
+        _expirar(db, pedido)
+        db.commit()
+        raise AcaoRecusada("Este Pix expirou e o pedido foi cancelado. Gere um novo Pix.", 409)
+
+    _transicionar(db, pedido, StatusPedido.PAGAMENTO_RETIDO, ator_id=comprador_id, papel=COMPRADOR)
     # secrets (e não random): o código é um segredo, então precisa vir de um
     # gerador criptograficamente seguro, não de um previsível.
     pedido.codigo_verificacao = f"{secrets.randbelow(900000) + 100000}"
+    pedido.pago_em = agora
+    pedido.liberar_ate = agora + timedelta(days=settings.LIBERACAO_AUTOMATICA_DIAS)
     db.commit()
     db.refresh(pedido)
     return pedido
 
 
 def validar_entrega_e_liberar(db: Session, pedido_id: int, codigo: str):
+    """
+    Comprador libera o pagamento com o código. Vale também durante uma
+    disputa: se ele mesmo resolveu com o vendedor, pode encerrá-la liberando.
+    """
     pedido = _pedido_travado(db, pedido_id)
     if (
         pedido
-        and pedido.status == StatusPedido.PAGAMENTO_RETIDO
+        and pedido.status in (StatusPedido.PAGAMENTO_RETIDO, StatusPedido.EM_DISPUTA)
         and pedido.codigo_verificacao
         # compare_digest: comparação em tempo constante (não vaza, pelo
         # tempo de resposta, quantos caracteres do código estavam certos).
@@ -366,18 +439,195 @@ def validar_entrega_e_liberar(db: Session, pedido_id: int, codigo: str):
             pedido.codigo_verificacao.encode("utf-8"), codigo.strip().encode("utf-8")
         )
     ):
-        _transicionar(db, pedido, StatusPedido.FINALIZADO, ator_id=pedido.comprador_id)
+        motivo = "comprador_encerrou_disputa" if pedido.status == StatusPedido.EM_DISPUTA else None
+        _transicionar(db, pedido, StatusPedido.FINALIZADO, ator_id=pedido.comprador_id, papel=COMPRADOR, motivo=motivo)
+        pedido.liberar_ate = None
         db.commit()
         db.refresh(pedido)
         return pedido
     return None
 
 
+def cancelar_pedido(db: Session, pedido_id: int, comprador_id: int) -> models.Pedido:
+    """Comprador desiste de um Pix ainda não pago; a unidade volta ao estoque."""
+    pedido = _pedido_do_comprador(db, pedido_id, comprador_id)
+    if pedido.status != StatusPedido.AGUARDANDO_PAGAMENTO:
+        raise AcaoRecusada(
+            "Só dá para cancelar um pedido que ainda não foi pago. "
+            "Se já pagou e houve problema, abra uma disputa.", 409,
+        )
+    _transicionar(db, pedido, StatusPedido.CANCELADO, ator_id=comprador_id, papel=COMPRADOR,
+                  motivo="cancelado_pelo_comprador")
+    _devolver_estoque(db, pedido.anuncio_id)
+    db.commit()
+    db.refresh(pedido)
+    return pedido
+
+
+def abrir_disputa(db: Session, pedido_id: int, comprador_id: int, motivo: str) -> models.Pedido:
+    """
+    Comprador contesta um pedido pago (não recebeu, veio diferente...). O
+    dinheiro continua retido e a liberação automática é suspensa até a
+    mediação (ou até o vendedor reembolsar, ou o comprador desistir).
+    """
+    pedido = _pedido_do_comprador(db, pedido_id, comprador_id)
+    if pedido.status != StatusPedido.PAGAMENTO_RETIDO:
+        raise AcaoRecusada("Só dá para abrir disputa de um pedido pago e ainda em escrow.", 409)
+    if pedido.liberar_ate is not None and pedido.liberar_ate <= _agora():
+        raise AcaoRecusada("O prazo para abrir disputa deste pedido terminou.", 409)
+    _transicionar(db, pedido, StatusPedido.EM_DISPUTA, ator_id=comprador_id, papel=COMPRADOR, motivo=motivo)
+    pedido.liberar_ate = None
+    db.commit()
+    db.refresh(pedido)
+    return pedido
+
+
+def estornar_pelo_vendedor(db: Session, pedido_id: int, vendedor_id: int, motivo: str) -> models.Pedido:
+    """
+    Vendedor devolve o dinheiro ao comprador (não consegue entregar, ou
+    aceitou a reclamação da disputa). O estoque NÃO volta automaticamente:
+    o pagamento existiu e o item pode ter sido entregue; o vendedor ajusta o
+    estoque se for o caso.
+    """
+    pedido = _pedido_travado(db, pedido_id)
+    if not pedido or pedido.vendedor_id != vendedor_id:
+        raise AcaoRecusada(NAO_ENCONTRADO, 404)
+    if pedido.status not in (StatusPedido.PAGAMENTO_RETIDO, StatusPedido.EM_DISPUTA):
+        raise AcaoRecusada("Só dá para reembolsar um pedido pago que ainda está em escrow.", 409)
+    _transicionar(db, pedido, StatusPedido.ESTORNADO, ator_id=vendedor_id, papel=VENDEDOR, motivo=motivo)
+    pedido.liberar_ate = None
+    db.commit()
+    db.refresh(pedido)
+    return pedido
+
+
+DECISOES_MEDIACAO = {
+    "liberar_vendedor": StatusPedido.FINALIZADO,
+    "estornar_comprador": StatusPedido.ESTORNADO,
+}
+
+
+def resolver_disputa(db: Session, pedido_id: int, admin_id: int, decisao: str, motivo: str) -> models.Pedido:
+    """Mediação: um administrador decide quem fica com o dinheiro."""
+    pedido = _pedido_travado(db, pedido_id)
+    if not pedido:
+        raise AcaoRecusada(NAO_ENCONTRADO, 404)
+    if pedido.status != StatusPedido.EM_DISPUTA:
+        raise AcaoRecusada("Este pedido não está em disputa.", 409)
+    _transicionar(db, pedido, DECISOES_MEDIACAO[decisao], ator_id=admin_id, papel=MEDIACAO, motivo=motivo)
+    db.commit()
+    db.refresh(pedido)
+    return pedido
+
+
+# =========================================================
+# PROCESSADOR DE PRAZOS
+# =========================================================
+
+# Chave do advisory lock do processador (diferente da usada nas migrações).
+_LOCK_PRAZOS = 7_202_612
+
+
+@contextmanager
+def _vez_do_processador(db: Session):
+    """
+    Garante que só UM processo varre os prazos por vez (Postgres). Os workers
+    do gunicorn sobem juntos e os seus laços disparam no mesmo instante; sem
+    isso, eles se atropelavam e o Postgres abortava alguns com deadlock.
+    pg_try_advisory_lock não espera: quem não conseguir a vez simplesmente
+    pula esta rodada. O lock fica numa conexão separada, que dura a rodada
+    inteira (a sessão troca de conexão a cada commit).
+    """
+    engine = db.get_bind()
+    if engine.dialect.name != "postgresql":
+        yield True
+        return
+    with engine.connect() as conn:
+        conseguiu = conn.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": _LOCK_PRAZOS}).scalar()
+        try:
+            yield bool(conseguiu)
+        finally:
+            if conseguiu:
+                conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": _LOCK_PRAZOS})
+                conn.commit()
+
+
+def processar_prazos(db: Session, agora: datetime | None = None, lote: int = 100) -> dict:
+    """
+    Aplica os prazos vencidos:
+      - Pix não pago depois de pix_expira_em  -> cancelado (estoque devolvido)
+      - pago e não liberado até liberar_ate   -> finalizado (liberação automática)
+
+    Proteções contra concorrência:
+      - só um processo varre por vez (advisory lock, veja _vez_do_processador);
+      - cada lote é lido com FOR UPDATE SKIP LOCKED: um pedido que o comprador
+        está pagando/cancelando neste instante é pulado, não esperado, e volta
+        na próxima rodada; a transição é validada de novo pela máquina de estados;
+      - o estoque é devolvido agrupado por anúncio, em ordem de id, para que
+        transações concorrentes travem os anúncios sempre na mesma ordem.
+    No SQLite (testes/dev) os locks são simplesmente ignorados.
+    """
+    agora = agora or _agora()
+    P = models.Pedido
+    resultado = {"pix_expirados": 0, "liberados_automaticamente": 0}
+
+    def _lote(filtro):
+        return db.execute(
+            select(P).where(*filtro).order_by(P.id).limit(lote)
+            .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
+        ).scalars().all()
+
+    with _vez_do_processador(db) as minha_vez:
+        if not minha_vez:
+            return resultado
+
+        while True:
+            vencidos = _lote((P.status == StatusPedido.AGUARDANDO_PAGAMENTO, P.pix_expira_em <= agora))
+            devolver = Counter()
+            for pedido in vencidos:
+                _transicionar(db, pedido, StatusPedido.CANCELADO, ator_id=None, papel=SISTEMA, motivo="pix_expirado")
+                devolver[pedido.anuncio_id] += 1
+            for anuncio_id in sorted(devolver):
+                db.execute(
+                    update(models.Anuncio).where(models.Anuncio.id == anuncio_id)
+                    .values(estoque=models.Anuncio.estoque + devolver[anuncio_id])
+                )
+            db.commit()
+            resultado["pix_expirados"] += len(vencidos)
+            if len(vencidos) < lote:
+                break
+
+        while True:
+            a_liberar = _lote((P.status == StatusPedido.PAGAMENTO_RETIDO, P.liberar_ate <= agora))
+            for pedido in a_liberar:
+                _transicionar(db, pedido, StatusPedido.FINALIZADO, ator_id=None, papel=SISTEMA,
+                              motivo="liberacao_automatica")
+                pedido.liberar_ate = None
+            db.commit()
+            resultado["liberados_automaticamente"] += len(a_liberar)
+            if len(a_liberar) < lote:
+                break
+
+    return resultado
+
+
+# =========================================================
+# CONSULTAS
+# =========================================================
+
 def get_pedido_by_id(db: Session, pedido_id: int):
     return db.query(models.Pedido).filter(models.Pedido.id == pedido_id).first()
 
 
-# FILTROS / CONSULTAS
+def get_pedido_com_historico(db: Session, pedido_id: int):
+    P = models.Pedido
+    return (
+        db.query(P).options(joinedload(P.anuncio), selectinload(P.eventos))
+        .filter(P.id == pedido_id).first()
+    )
+
+
 def get_pedidos_por_comprador(db: Session, comprador_id: int):
     P = models.Pedido
     return (
@@ -386,6 +636,28 @@ def get_pedidos_por_comprador(db: Session, comprador_id: int):
         .order_by(P.id.desc())
         .all()
     )
+
+
+def get_vendas_do_vendedor(db: Session, vendedor_id: int, limite: int = 200):
+    P = models.Pedido
+    return (
+        db.query(P).options(joinedload(P.anuncio), joinedload(P.comprador), selectinload(P.eventos))
+        .filter(P.vendedor_id == vendedor_id)
+        .order_by(P.id.desc())
+        .limit(limite)
+        .all()
+    )
+
+
+def get_disputas_abertas(db: Session):
+    P = models.Pedido
+    return (
+        db.query(P).options(joinedload(P.anuncio), selectinload(P.eventos))
+        .filter(P.status == StatusPedido.EM_DISPUTA)
+        .order_by(P.id)
+        .all()
+    )
+
 
 def contar_vendas_vendedor(db: Session, vendedor_id: int) -> int:
     return db.query(models.Pedido).filter(

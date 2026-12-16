@@ -3,6 +3,7 @@ import os
 # Os testes usam um banco SQLite em memória por teste (fixture abaixo); a
 # subida da aplicação não deve migrar/semear o banco "de verdade".
 os.environ["PREPARAR_BANCO_NO_STARTUP"] = "false"
+os.environ["PROCESSAR_PRAZOS_EM_SEGUNDO_PLANO"] = "false"
 os.environ.setdefault("SECRET_KEY", "chave-so-para-testes")
 
 import pytest  # noqa: E402

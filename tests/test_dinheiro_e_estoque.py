@@ -203,7 +203,7 @@ def test_transicao_invalida_e_bloqueada(client):
     db = _sessao()
     pedido = db.get(models.Pedido, pedido_id)
     with pytest.raises(crud.TransicaoInvalida):
-        crud._transicionar(db, pedido, models.StatusPedido.AGUARDANDO_PAGAMENTO, ator_id=None)
+        crud._transicionar(db, pedido, models.StatusPedido.AGUARDANDO_PAGAMENTO, ator_id=None, papel=crud.SISTEMA)
     db.close()
 
 
@@ -218,7 +218,7 @@ def test_pedido_novo_so_nasce_aguardando_pagamento(client):
     db = _sessao()
     pedido = models.Pedido()
     with pytest.raises(crud.TransicaoInvalida):
-        crud._transicionar(db, pedido, models.StatusPedido.FINALIZADO, ator_id=None)
+        crud._transicionar(db, pedido, models.StatusPedido.FINALIZADO, ator_id=None, papel=crud.SISTEMA)
     db.close()
 
 
