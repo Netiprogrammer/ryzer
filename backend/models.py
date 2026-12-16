@@ -1,5 +1,4 @@
 import enum
-from datetime import datetime
 
 from sqlalchemy import (
     Boolean,
@@ -9,6 +8,7 @@ from sqlalchemy import (
     ForeignKey,
     Integer,
     String,
+    false,
 )
 from sqlalchemy import (
     Enum as SQLEnum,
@@ -16,6 +16,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import relationship
 
 from .database import Base
+from .tempo import agora_utc
 
 # =========================================================
 # BLOCO 1: STATUS DO PEDIDO (REGRAS DO ESCROW)
@@ -29,19 +30,37 @@ class StatusPedido(enum.Enum):
     """
     AGUARDANDO_PAGAMENTO = "aguardando_pagamento"  # Pix gerado, esperando confirmação.
     PAGAMENTO_RETIDO = "pagamento_retido"          # Comprador pagou; o dinheiro está travado com o Ryzer.
-    FINALIZADO = "finalizado"                      # Comprador confirmou o recebimento; vendedor recebeu.
-    CANCELADO = "cancelado"                        # Transação desfeita.
+    EM_DISPUTA = "em_disputa"                      # Comprador contestou; o dinheiro segue travado até a mediação.
+    FINALIZADO = "finalizado"                      # Dinheiro liberado ao vendedor (fim feliz).
+    CANCELADO = "cancelado"                        # Não foi pago (cancelado ou Pix expirado); estoque devolvido.
+    ESTORNADO = "estornado"                        # Foi pago e o dinheiro voltou ao comprador.
 
 
 # Transições permitidas da máquina de estados do escrow. Qualquer mudança de
 # status passa por crud._transicionar, que consulta este mapa: assim não
 # existe caminho "escondido" (ex.: ir de aguardando direto para finalizado).
+#
+#   aguardando_pagamento --pagou--> pagamento_retido --liberou/prazo--> finalizado
+#          |                              |      ^
+#   cancelou/expirou                disputa|      |mediação: vendedor tem razão
+#          v                              v      |
+#      cancelado                       em_disputa -+--mediação: comprador tem razão--> estornado
+#                         pagamento_retido --vendedor reembolsa--> estornado
+#
+# Repare: não existe saída de "pago" para "cancelado". Depois que o dinheiro
+# entrou, a única forma de desfazer é o ESTORNO, que é um evento diferente
+# (dinheiro devolvido) e fica registrado como tal.
 TRANSICOES_PERMITIDAS: dict[StatusPedido, set[StatusPedido]] = {
     StatusPedido.AGUARDANDO_PAGAMENTO: {StatusPedido.PAGAMENTO_RETIDO, StatusPedido.CANCELADO},
-    StatusPedido.PAGAMENTO_RETIDO: {StatusPedido.FINALIZADO, StatusPedido.CANCELADO},
+    StatusPedido.PAGAMENTO_RETIDO: {StatusPedido.FINALIZADO, StatusPedido.EM_DISPUTA, StatusPedido.ESTORNADO},
+    StatusPedido.EM_DISPUTA: {StatusPedido.FINALIZADO, StatusPedido.ESTORNADO},
     StatusPedido.FINALIZADO: set(),
     StatusPedido.CANCELADO: set(),
+    StatusPedido.ESTORNADO: set(),
 }
+
+# Estados finais: nada mais acontece com o pedido.
+STATUS_FINAIS = {s for s, destinos in TRANSICOES_PERMITIDAS.items() if not destinos}
 
 
 def _status_enum(nome: str) -> SQLEnum:
@@ -79,6 +98,11 @@ class Usuario(Base):
     # IMPORTANTE: Nunca guardo senha pura, apenas o hash gerado no security.py
     senha_hash = Column(String, nullable=False)
 
+    # Pode mediar disputas. Só é ligado por fora da API (python -m backend.admin
+    # promover <email>, ou um UPDATE no banco): o cadastro é aberto e não
+    # verifica e-mail, então nenhum dado que o usuário digita pode dar esse poder.
+    is_admin = Column(Boolean, nullable=False, default=False, server_default=false())
+
     anuncios = relationship("Anuncio", back_populates="vendedor")
     compras = relationship("Pedido", foreign_keys="[Pedido.comprador_id]", back_populates="comprador")
 
@@ -115,7 +139,7 @@ class Anuncio(Base):
     # O que o comprador recebe (link, chave, instruções). Só é exibido para
     # quem comprou, e só depois que o pagamento é liberado.
     conteudo_digital = Column(String, nullable=True)
-    criado_em = Column(DateTime, default=datetime.now, nullable=False)
+    criado_em = Column(DateTime, default=agora_utc, nullable=False)
 
     vendedor = relationship("Usuario", back_populates="anuncios")
     pedidos = relationship("Pedido", back_populates="anuncio")
@@ -153,8 +177,14 @@ class Pedido(Base):
     # Segredo de 6 dígitos que o comprador usa para liberar o pagamento.
     codigo_verificacao = Column(String(6), nullable=True)
 
-    criado_em = Column(DateTime, default=datetime.now, nullable=False)
-    atualizado_em = Column(DateTime, default=datetime.now, onupdate=datetime.now, nullable=False)
+    criado_em = Column(DateTime, default=agora_utc, nullable=False)
+    atualizado_em = Column(DateTime, default=agora_utc, onupdate=agora_utc, nullable=False)
+
+    # Prazos (Fase 2). Indexados porque o processador de prazos procura por
+    # eles a cada minuto.
+    pix_expira_em = Column(DateTime, nullable=True, index=True)  # até quando o Pix pode ser pago
+    pago_em = Column(DateTime, nullable=True)
+    liberar_ate = Column(DateTime, nullable=True, index=True)    # depois disso, liberação automática
 
     anuncio = relationship("Anuncio", back_populates="pedidos")
     comprador = relationship("Usuario", foreign_keys=[comprador_id], back_populates="compras")
@@ -174,7 +204,14 @@ class PedidoEvento(Base):
     pedido_id = Column(Integer, ForeignKey("pedidos.id"), nullable=False, index=True)
     de_status = Column(String(30), nullable=True)  # None = pedido acabou de nascer
     para_status = Column(String(30), nullable=False)
-    ator_id = Column(Integer, ForeignKey("usuarios.id"), nullable=True)
-    criado_em = Column(DateTime, default=datetime.now, nullable=False)
+    ator_id = Column(Integer, ForeignKey("usuarios.id"), nullable=True)  # None = o próprio sistema
+    # Papel de quem agiu: comprador, vendedor, sistema ou mediacao. Gravado na
+    # hora da transição (nunca deduzido do texto do motivo, que é digitado
+    # pelo usuário e poderia fingir ser a mediação).
+    ator_papel = Column(String(20), nullable=False)
+    # Por que aconteceu: "pix_expirado", "liberacao_automatica", o texto da
+    # disputa, a justificativa do estorno, a decisão da mediação...
+    motivo = Column(String(500), nullable=True)
+    criado_em = Column(DateTime, default=agora_utc, nullable=False)
 
     pedido = relationship("Pedido", back_populates="eventos")

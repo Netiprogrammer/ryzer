@@ -25,6 +25,9 @@ até ele confirmar que recebeu o produto. Só então o pagamento é liberado ao 
 | Dois compradores levando a última unidade | `SELECT ... FOR UPDATE` no checkout, testado com **10 compras simultâneas** no Postgres |
 | Status de pagamento mudando por caminhos indevidos | **Máquina de estados** explícita + **histórico de eventos** de cada pedido ([ADR 0003](docs/adr/0003-anuncio-separado-de-pedido.md)) |
 | Vários workers migrando o banco ao mesmo tempo | **Advisory lock** do Postgres na subida |
+| Pix abandonado prendendo estoque; comprador que some | **Prazos** (Pix expira, liberação automática) aplicados em segundo plano com `SKIP LOCKED` |
+| Comprador que não recebeu / vendedor que não pode entregar | **Disputa**, **estorno** e **mediação**, cada um com motivo e papel de quem agiu registrados |
+| Prazo exibido no fuso errado | Datas guardadas em **UTC** e enviadas com fuso; o navegador mostra na hora local |
 | Vazamento de dados | Vitrine pública sem comprador, código de liberação ou conteúdo comprado |
 
 ## Fluxo do escrow
@@ -33,15 +36,24 @@ até ele confirmar que recebeu o produto. Só então o pagamento é liberado ao 
 stateDiagram-v2
     [*] --> aguardando_pagamento: checkout (reserva 1 unidade)
     aguardando_pagamento --> pagamento_retido: Pix confirmado (gera código)
-    pagamento_retido --> finalizado: comprador digita o código
-    aguardando_pagamento --> cancelado
-    pagamento_retido --> cancelado
+    aguardando_pagamento --> cancelado: comprador cancela / Pix expira (30 min)
+    pagamento_retido --> finalizado: comprador digita o código / prazo de 7 dias
+    pagamento_retido --> em_disputa: comprador contesta
+    pagamento_retido --> estornado: vendedor reembolsa
+    em_disputa --> finalizado: mediação a favor do vendedor / comprador libera
+    em_disputa --> estornado: mediação a favor do comprador / vendedor reembolsa
     finalizado --> [*]
     cancelado --> [*]
+    estornado --> [*]
 ```
 
 Cada transição passa por uma única função (`crud._transicionar`), que recusa
-caminhos não previstos e grava o evento em `pedido_eventos` na mesma transação.
+caminhos não previstos e grava o evento em `pedido_eventos` na mesma transação,
+com o motivo. Depois de pago, não existe "cancelar": só **estorno**, que fica
+registrado como tal e não conta como venda ([ADR 0005](docs/adr/0005-escrow-completo.md)).
+
+Os prazos são aplicados por um **processador em segundo plano**: cada worker do gunicorn roda o
+seu, e o `FOR UPDATE SKIP LOCKED` garante que dois workers nunca processem o mesmo pedido.
 
 ## Arquitetura
 
@@ -92,6 +104,21 @@ cp .env.example .env            # opcional: sem DATABASE_URL, usa SQLite local
 uvicorn backend.main:app --reload
 ```
 
+**Configuração opcional** (variáveis de ambiente, veja `.env.example`):
+`PIX_EXPIRA_MINUTOS` (padrão 30) e `LIBERACAO_AUTOMATICA_DIAS` (padrão 7).
+
+**Mediação de disputas:** cadastre-se pelo site e promova a sua conta:
+
+```bash
+python -m backend.admin promover voce@exemplo.com
+```
+
+Sem terminal no servidor, rode no console SQL do banco:
+`UPDATE usuarios SET is_admin = true WHERE lower(email) = 'voce@exemplo.com';`
+
+Nenhuma conta é administradora por padrão, nem as de demonstração. O cadastro
+não verifica e-mail, então esse poder nunca vem de algo digitado no site.
+
 **Contas de demonstração:** `vendedor@ryzer.demo` / `demo12345` (vendedor com produtos)
 e `admin@teste.com` / `ryzer123`.
 
@@ -121,6 +148,12 @@ em todo pull request.
 | `POST` | `/projetos/{id}/checkout/pix/` | Cria o pedido e o Pix simulado |
 | `POST` | `/pedidos/{id}/pix/confirmar` | Simula a confirmação do pagamento |
 | `POST` | `/pedidos/{id}/liberar/` | Comprador libera o pagamento com o código |
+| `POST` | `/pedidos/{id}/cancelar` | Comprador cancela um Pix ainda não pago |
+| `POST` | `/pedidos/{id}/disputa` | Comprador contesta um pedido pago |
+| `POST` | `/pedidos/{id}/estornar` | Vendedor reembolsa o comprador |
+| `GET` | `/pedidos/{id}` | Pedido com histórico (comprador, vendedor ou mediação) |
+| `GET` | `/vendedor/{id}/vendas` | Vendas do vendedor, com disputas |
+| `GET` / `POST` | `/admin/disputas` · `/admin/pedidos/{id}/resolver` | Mediação (contas com `is_admin`) |
 | `GET` | `/usuarios/{id}/pedidos` | Compras do usuário |
 | `GET` | `/vendedor/{id}/anuncios` | Painel do vendedor (estoque e vendas por anúncio) |
 
@@ -129,7 +162,7 @@ Documentação completa e interativa em `/docs`.
 ## Roadmap
 
 - [x] **Fase 1 — Fundação:** centavos, Alembic, anúncio × pedido, histórico, Docker, CI
-- [ ] **Fase 2 — Escrow completo:** cancelamento, estorno, expiração do Pix, disputa
+- [x] **Fase 2 — Escrow completo:** cancelamento, expiração do Pix, liberação automática, disputa, estorno e mediação
 - [ ] **Fase 3 — Webhook de pagamento:** gateway simulado com assinatura HMAC, idempotência e padrão outbox
 - [ ] **Fase 4 — Eventos:** Redis Streams com consumidores independentes ([ADR 0004](docs/adr/0004-fila-com-redis-streams.md))
 - [ ] **Fase 5 — Gamificação de vendedores:** metas, pontos e ranking em tempo real

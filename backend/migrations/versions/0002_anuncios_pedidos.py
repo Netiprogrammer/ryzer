@@ -18,7 +18,7 @@ Revision ID: 0002_anuncios_pedidos
 Revises: 0001_baseline_legado
 Create Date: 2026-12-16
 """
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Sequence, Union
 
@@ -148,7 +148,7 @@ def _copiar_dados_legados(conn) -> None:
     pedidos = sa.Table("pedidos", meta, autoload_with=conn)
     eventos = sa.Table("pedido_eventos", meta, autoload_with=conn)
 
-    agora = datetime.now()
+    agora = datetime.now(timezone.utc).replace(tzinfo=None)  # o projeto guarda datas em UTC
     for p in linhas:
         status = (str(p["status"]) if p["status"] is not None else "ABERTO").lower()
         if status.startswith("statusprojeto."):

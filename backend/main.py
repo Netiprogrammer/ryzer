@@ -1,10 +1,12 @@
+import asyncio
 import math
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import List, Literal, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -15,7 +17,7 @@ from sqlalchemy.orm import Session
 
 from backend import crud, models, schemas, security
 from backend.config import settings
-from backend.database import get_db
+from backend.database import SessionLocal, get_db
 from backend.dinheiro import centavos_para_reais
 
 # --- CONFIGURAÇÃO DE CAMINHOS ABSOLUTOS ---
@@ -50,7 +52,36 @@ async def lifespan(app: FastAPI):
                     raise
                 print(f"⚠️  Banco indisponível no startup (tentativa {tentativa}/3): {e}")
                 time.sleep(2 * tentativa)
+    # Processador de prazos em segundo plano: expira Pix não pago e libera
+    # pagamentos vencidos. Cada worker do gunicorn roda o seu; o SKIP LOCKED
+    # em crud.processar_prazos garante que nunca processem o mesmo pedido.
+    tarefa = asyncio.create_task(_laco_de_prazos()) if settings.PROCESSAR_PRAZOS_EM_SEGUNDO_PLANO else None
     yield
+    if tarefa:
+        tarefa.cancel()
+        with suppress(asyncio.CancelledError):
+            await tarefa
+
+
+def _processar_prazos_uma_vez() -> dict:
+    db = SessionLocal()
+    try:
+        return crud.processar_prazos(db)
+    finally:
+        db.close()
+
+
+async def _laco_de_prazos():
+    while True:
+        try:
+            # Em thread separada: o processador usa o banco de forma síncrona
+            # e não pode travar o event loop que atende as requisições.
+            resultado = await run_in_threadpool(_processar_prazos_uma_vez)
+            if any(resultado.values()):
+                print(f"⏱️  Prazos processados: {resultado}")
+        except Exception as e:  # um erro numa varredura não pode matar o laço
+            print(f"⚠️  Falha ao processar prazos: {e}")
+        await asyncio.sleep(settings.PRAZOS_INTERVALO_SEGUNDOS)
 
 
 app = FastAPI(title="Ryzer Marketplace", lifespan=lifespan)
@@ -150,6 +181,8 @@ def _pedido_comprador(p: models.Pedido) -> schemas.PedidoComprador:
         pix_copia_cola=p.pix_copia_cola if aguardando else None,
         conteudo_digital=p.anuncio.conteudo_digital if finalizado else None,
         data_criacao=p.criado_em,
+        pix_expira_em=p.pix_expira_em if aguardando else None,
+        liberar_ate=p.liberar_ate,
     )
 
 
@@ -278,16 +311,15 @@ def confirmar_pagamento_pix(
     Botão "Já paguei" do frontend: simula o webhook que um gateway de
     pagamento de verdade mandaria quando o Pix fosse compensado.
     """
-    pedido = crud.confirmar_pagamento_pix(db, pedido_id=pedido_id, comprador_id=current_user.id)
-    if not pedido:
-        raise HTTPException(
-            status_code=404,
-            detail="Cobrança Pix não encontrada, já paga, ou não pertence a você.",
-        )
+    try:
+        pedido = crud.confirmar_pagamento_pix(db, pedido_id=pedido_id, comprador_id=current_user.id)
+    except crud.AcaoRecusada as e:
+        raise HTTPException(status_code=e.status_http, detail=e.mensagem)
     return {
         "pedido_id": pedido.id,
         "status": pedido.status.value,
         "codigo_verificacao": pedido.codigo_verificacao,
+        "liberar_ate": pedido.liberar_ate,
         "mensagem": f"PAGAMENTO RETIDO: Use o código {pedido.codigo_verificacao} para liberar após receber o produto.",
     }
 
@@ -317,6 +349,131 @@ def liberar_pagamento(
         valor=centavos_para_reais(liberado.valor_centavos), valor_centavos=liberado.valor_centavos,
         status=liberado.status.value, conteudo_digital=liberado.anuncio.conteudo_digital,
     )
+
+def _executar(acao, *args, **kwargs):
+    """Chama uma ação do escrow e traduz a recusa em erro HTTP com mensagem amigável."""
+    try:
+        return acao(*args, **kwargs)
+    except crud.AcaoRecusada as e:
+        raise HTTPException(status_code=e.status_http, detail=e.mensagem)
+
+
+def _pedido_detalhe(p: models.Pedido) -> schemas.PedidoDetalhe:
+    return schemas.PedidoDetalhe(
+        id=p.id, projeto_id=p.anuncio_id, titulo=p.anuncio.titulo,
+        valor=centavos_para_reais(p.valor_centavos), valor_centavos=p.valor_centavos,
+        status=p.status.value, data_criacao=p.criado_em,
+        pix_expira_em=p.pix_expira_em, pago_em=p.pago_em, liberar_ate=p.liberar_ate,
+        historico=[
+            schemas.EventoPedido(
+                de_status=e.de_status, para_status=e.para_status, ator=e.ator_papel,
+                motivo=e.motivo, criado_em=e.criado_em,
+            )
+            for e in p.eventos
+        ],
+    )
+
+
+@app.get("/pedidos/{pedido_id}", response_model=schemas.PedidoDetalhe, tags=["Escrow / Pix"])
+def detalhe_do_pedido(
+    pedido_id: int,
+    current_user: models.Usuario = Depends(security.get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Pedido com o histórico completo. Visível para comprador, vendedor e mediação."""
+    pedido = crud.get_pedido_com_historico(db, pedido_id)
+    envolvido = pedido and current_user.id in (pedido.comprador_id, pedido.vendedor_id)
+    if not pedido or not (envolvido or current_user.is_admin):
+        raise HTTPException(status_code=404, detail=crud.NAO_ENCONTRADO)
+    return _pedido_detalhe(pedido)
+
+
+@app.post("/pedidos/{pedido_id}/cancelar", response_model=schemas.PedidoDetalhe, tags=["Escrow / Pix"])
+def cancelar_pedido(
+    pedido_id: int,
+    current_user: models.Usuario = Depends(security.get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Comprador desiste de um Pix ainda não pago. A unidade volta ao estoque."""
+    pedido = _executar(crud.cancelar_pedido, db, pedido_id, current_user.id)
+    return _pedido_detalhe(pedido)
+
+
+@app.post("/pedidos/{pedido_id}/disputa", response_model=schemas.PedidoDetalhe, tags=["Escrow / Pix"])
+def abrir_disputa(
+    pedido_id: int,
+    dados: schemas.Motivo,
+    current_user: models.Usuario = Depends(security.get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Comprador contesta um pedido pago (não recebeu, veio diferente...). O
+    dinheiro fica retido até o vendedor reembolsar, o comprador desistir
+    (liberando com o código) ou a mediação decidir.
+    """
+    pedido = _executar(crud.abrir_disputa, db, pedido_id, current_user.id, dados.motivo)
+    return _pedido_detalhe(pedido)
+
+
+@app.post("/pedidos/{pedido_id}/estornar", response_model=schemas.PedidoDetalhe, tags=["Escrow / Pix"])
+def estornar_pedido(
+    pedido_id: int,
+    dados: schemas.Motivo,
+    current_user: models.Usuario = Depends(security.get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Vendedor reembolsa o comprador de um pedido pago (em escrow ou em disputa)."""
+    pedido = _executar(crud.estornar_pelo_vendedor, db, pedido_id, current_user.id, dados.motivo)
+    return _pedido_detalhe(pedido)
+
+
+@app.get("/vendedor/{vendedor_id}/vendas", response_model=List[schemas.VendaDoVendedor], tags=["Usuários"])
+def vendas_do_vendedor(
+    vendedor_id: int,
+    current_user: models.Usuario = Depends(security.get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Vendas do próprio vendedor (sem o código de liberação do comprador)."""
+    if current_user.id != vendedor_id:
+        raise HTTPException(status_code=403, detail="Você só pode ver as suas próprias vendas.")
+    vendas = []
+    for p in crud.get_vendas_do_vendedor(db, vendedor_id):
+        disputa = next((e.motivo for e in reversed(p.eventos) if e.para_status == "em_disputa"), None)
+        vendas.append(schemas.VendaDoVendedor(
+            id=p.id, projeto_id=p.anuncio_id, titulo=p.anuncio.titulo,
+            valor=centavos_para_reais(p.valor_centavos), valor_centavos=p.valor_centavos,
+            status=p.status.value, comprador_nome=p.comprador.nome, data_criacao=p.criado_em,
+            liberar_ate=p.liberar_ate,
+            motivo_disputa=disputa if p.status == models.StatusPedido.EM_DISPUTA else None,
+        ))
+    return vendas
+
+
+def _exigir_admin(current_user: models.Usuario = Depends(security.get_current_user)) -> models.Usuario:
+    if not current_user.is_admin:
+        raise HTTPException(status_code=403, detail="Apenas a mediação pode fazer isso.")
+    return current_user
+
+
+# Mediação: só usuários com is_admin = true. Esse campo nunca é ligado pela
+# API — veja backend/admin.py (python -m backend.admin promover <email>).
+@app.get("/admin/disputas", response_model=List[schemas.PedidoDetalhe], tags=["Mediação"])
+def listar_disputas(_admin: models.Usuario = Depends(_exigir_admin), db: Session = Depends(get_db)):
+    """Disputas abertas, com o histórico de cada uma."""
+    return [_pedido_detalhe(p) for p in crud.get_disputas_abertas(db)]
+
+
+@app.post("/admin/pedidos/{pedido_id}/resolver", response_model=schemas.PedidoDetalhe, tags=["Mediação"])
+def resolver_disputa(
+    pedido_id: int,
+    dados: schemas.ResolucaoDisputa,
+    admin: models.Usuario = Depends(_exigir_admin),
+    db: Session = Depends(get_db),
+):
+    """Mediação decide a disputa: libera ao vendedor ou estorna ao comprador."""
+    pedido = _executar(crud.resolver_disputa, db, pedido_id, admin.id, dados.decisao, dados.motivo)
+    return _pedido_detalhe(pedido)
+
 
 @app.get("/health")
 def healthcheck():

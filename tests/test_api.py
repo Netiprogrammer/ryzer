@@ -141,9 +141,9 @@ def test_fluxo_completo_pix_ate_liberacao(client):
     assert liberado["status"] == "finalizado"
     assert liberado["conteudo_digital"] == "link-curso-secreto"
 
-    # 5. Pagar de novo um pedido já pago não funciona
+    # 5. Pagar de novo um pedido já pago não funciona (e o dono recebe o motivo)
     res = client.post(f"/pedidos/{pedido_id}/pix/confirmar", headers=auth_header(token_comprador))
-    assert res.status_code == 404
+    assert res.status_code == 409
 
 
 def test_apenas_comprador_pode_liberar_pagamento(client):

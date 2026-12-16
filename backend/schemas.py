@@ -1,11 +1,11 @@
 import re
-from datetime import datetime
 from enum import Enum
 from typing import List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from backend.dinheiro import VALOR_MAX_REAIS, reais_para_centavos
+from backend.tempo import DataHora
 
 # Categorias que a vitrine conhece (o front tem um ícone por categoria).
 # "geral" é o valor padrão antigo, mantido pra não quebrar anúncios existentes.
@@ -29,8 +29,10 @@ class StatusPedidoSchema(str, Enum):
     """Estados de um pedido (espelho de models.StatusPedido para a API)."""
     AGUARDANDO_PAGAMENTO = "aguardando_pagamento"
     PAGAMENTO_RETIDO = "pagamento_retido"
+    EM_DISPUTA = "em_disputa"
     FINALIZADO = "finalizado"
     CANCELADO = "cancelado"
+    ESTORNADO = "estornado"
 
 # =========================================================
 # BLOCO 2: CONTRATOS DE USUÁRIO
@@ -139,7 +141,7 @@ class ProjetoVitrine(BaseModel):
     estoque: int
     vendedor_id: int
     vendedor_nome: str
-    data_criacao: Optional[datetime] = None
+    data_criacao: Optional[DataHora] = None
 
 
 class AnuncioDoVendedor(BaseModel):
@@ -154,7 +156,7 @@ class AnuncioDoVendedor(BaseModel):
     vendas_finalizadas: int
     em_escrow: int
     aguardando_pagamento: int
-    data_criacao: Optional[datetime] = None
+    data_criacao: Optional[DataHora] = None
 
 
 # =========================================================
@@ -195,7 +197,70 @@ class PedidoComprador(BaseModel):
     codigo_verificacao: Optional[str] = None
     pix_copia_cola: Optional[str] = None
     conteudo_digital: Optional[str] = None
-    data_criacao: Optional[datetime] = None
+    data_criacao: Optional[DataHora] = None
+    # Prazos: até quando o Pix pode ser pago, e até quando o comprador pode
+    # liberar/abrir disputa antes da liberação automática.
+    pix_expira_em: Optional[DataHora] = None
+    liberar_ate: Optional[DataHora] = None
+
+
+class EventoPedido(BaseModel):
+    """Uma linha do histórico. O ator é um papel, não um id (não expõe ninguém)."""
+    de_status: Optional[str] = None
+    para_status: str
+    ator: Literal["comprador", "vendedor", "sistema", "mediacao"]
+    motivo: Optional[str] = None
+    criado_em: DataHora
+
+
+class PedidoDetalhe(BaseModel):
+    """Pedido com histórico completo (para comprador, vendedor ou mediação)."""
+    id: int
+    projeto_id: int
+    titulo: str
+    valor: float
+    valor_centavos: int
+    status: StatusPedidoSchema
+    data_criacao: Optional[DataHora] = None
+    pix_expira_em: Optional[DataHora] = None
+    pago_em: Optional[DataHora] = None
+    liberar_ate: Optional[DataHora] = None
+    historico: List[EventoPedido]
+
+
+class VendaDoVendedor(BaseModel):
+    """
+    Uma venda vista pelo vendedor. De propósito NÃO traz o código de
+    verificação (com ele o vendedor liberaria o próprio pagamento) nem o
+    e-mail do comprador.
+    """
+    id: int
+    projeto_id: int
+    titulo: str
+    valor: float
+    valor_centavos: int
+    status: StatusPedidoSchema
+    comprador_nome: str
+    data_criacao: Optional[DataHora] = None
+    liberar_ate: Optional[DataHora] = None
+    motivo_disputa: Optional[str] = None
+
+
+class Motivo(BaseModel):
+    """Justificativa de uma disputa ou de um reembolso."""
+    motivo: str = Field(min_length=5, max_length=500)
+
+    @field_validator("motivo")
+    @classmethod
+    def _sem_espacos_nas_pontas(cls, v: str) -> str:
+        v = v.strip()
+        if len(v) < 5:
+            raise ValueError("Explique em pelo menos 5 caracteres.")
+        return v
+
+
+class ResolucaoDisputa(Motivo):
+    decisao: Literal["liberar_vendedor", "estornar_comprador"]
 
 
 class PedidoLiberado(BaseModel):

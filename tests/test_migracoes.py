@@ -7,19 +7,26 @@ TEST_POSTGRES_URL aponta para um servidor (o CI sobe um). Exemplo local:
 """
 import os
 import threading
+import time
 import uuid
-from datetime import datetime
+from contextlib import contextmanager
+from datetime import datetime, timedelta
 
 import pytest
 from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
+from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 from backend import crud, models
 from backend.database import Base
 from backend.migracoes import BASELINE, _config, migrar
+from backend.tempo import agora_utc
+
+HEAD = ScriptDirectory.from_config(_config()).get_current_head()
 
 PG_URL = os.environ.get("TEST_POSTGRES_URL")
 BACKENDS = ["sqlite"] + (["postgresql"] if PG_URL else [])
@@ -63,7 +70,7 @@ def _versao(engine):
 
 def test_banco_novo_chega_ao_head_igual_aos_models(engine):
     migrar(engine)
-    assert _versao(engine) == "0002_anuncios_pedidos"
+    assert _versao(engine) == HEAD
     with engine.connect() as conn:
         diferencas = compare_metadata(MigrationContext.configure(conn), Base.metadata)
     assert diferencas == [], f"Models e migrações divergem: {diferencas}"
@@ -72,7 +79,7 @@ def test_banco_novo_chega_ao_head_igual_aos_models(engine):
 def test_migrar_duas_vezes_nao_faz_nada(engine):
     migrar(engine)
     migrar(engine)
-    assert _versao(engine) == "0002_anuncios_pedidos"
+    assert _versao(engine) == HEAD
 
 
 def test_banco_legado_e_carimbado_e_os_dados_migrados(engine):
@@ -101,7 +108,7 @@ def test_banco_legado_e_carimbado_e_os_dados_migrados(engine):
 
     migrar(engine)
 
-    assert _versao(engine) == "0002_anuncios_pedidos"
+    assert _versao(engine) == HEAD
     assert "projetos" not in inspect(engine).get_table_names()
     with engine.connect() as c:
         anuncios = {r.id: r for r in c.execute(text("SELECT * FROM anuncios"))}
@@ -178,7 +185,7 @@ def test_banco_com_alembic_version_vazia_e_carimbado(engine):
     with engine.begin() as c:
         c.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL PRIMARY KEY)"))
     migrar(engine)
-    assert _versao(engine) == "0002_anuncios_pedidos"
+    assert _versao(engine) == HEAD
 
 
 @pytest.mark.skipif(not PG_URL, reason="precisa de Postgres (TEST_POSTGRES_URL)")
@@ -270,3 +277,379 @@ def test_liberacao_dupla_nao_finaliza_duas_vezes(engine):
             "SELECT COUNT(*) FROM pedido_eventos WHERE pedido_id = :p AND para_status = 'finalizado'"
         ), {"p": pedido_id}).scalar_one()
     assert finalizacoes == 1
+
+
+def _upgrade_ate(engine, revisao):
+    cfg = _config()
+    with engine.begin() as conn:
+        cfg.attributes["connection"] = conn
+        command.upgrade(cfg, revisao)
+
+
+def _downgrade_ate(engine, revisao):
+    cfg = _config()
+    with engine.begin() as conn:
+        cfg.attributes["connection"] = conn
+        command.downgrade(cfg, revisao)
+
+
+def test_status_do_pedido_aceita_estados_novos_e_recusa_desconhecidos(engine):
+    migrar(engine)
+    with engine.begin() as c:
+        c.execute(text("INSERT INTO usuarios (id, nome, email, senha_hash) VALUES (1, 'V', 'v@x.com', 'h')"))
+        c.execute(text("INSERT INTO anuncios (id, vendedor_id, titulo, categoria, preco_centavos, estoque, ativo, criado_em) "
+                       "VALUES (1, 1, 'A', 'geral', 100, 1, true, :d)"), {"d": datetime.now()})
+
+    def inserir(status):
+        with engine.begin() as c:
+            c.execute(text("INSERT INTO pedidos (anuncio_id, comprador_id, vendedor_id, valor_centavos, status, "
+                           "criado_em, atualizado_em) VALUES (1, 1, 1, 100, :s, :d, :d)"),
+                      {"s": status, "d": datetime.now()})
+
+    for status in ("em_disputa", "estornado"):
+        inserir(status)
+    with pytest.raises(IntegrityError):
+        inserir("status_inventado")
+
+
+def test_0003_da_prazos_aos_pedidos_existentes_e_volta(engine, fuso_utc):
+    _upgrade_ate(engine, "0002_anuncios_pedidos")
+    criado = datetime(2026, 12, 1, 10, 0, 0)
+    with engine.begin() as c:
+        c.execute(text("INSERT INTO usuarios (id, nome, email, senha_hash) VALUES (1, 'V', 'v@x.com', 'h'), (2, 'C', 'c@x.com', 'h')"))
+        c.execute(text("INSERT INTO anuncios (id, vendedor_id, titulo, categoria, preco_centavos, estoque, ativo, criado_em) "
+                       "VALUES (1, 1, 'A', 'geral', 100, 0, true, :d)"), {"d": criado})
+        for pid, status in ((1, "aguardando_pagamento"), (2, "pagamento_retido"), (3, "finalizado")):
+            c.execute(text("INSERT INTO pedidos (id, anuncio_id, comprador_id, vendedor_id, valor_centavos, status, "
+                           "criado_em, atualizado_em) VALUES (:i, 1, 2, 1, 100, :s, :d, :d)"),
+                      {"i": pid, "s": status, "d": criado})
+        # histórico antigo: um evento do sistema, um do comprador e um do vendedor
+        for ator in (None, 2, 1):
+            c.execute(text("INSERT INTO pedido_eventos (pedido_id, de_status, para_status, ator_id, criado_em) "
+                           "VALUES (3, NULL, 'finalizado', :a, :d)"), {"a": ator, "d": criado})
+
+    antes = agora_utc()
+    migrar(engine)
+    assert _versao(engine) == HEAD
+
+    Sessao = sessionmaker(bind=engine)
+    with Sessao() as db:
+        pendente, pago, finalizado = (db.get(models.Pedido, i) for i in (1, 2, 3))
+        assert pendente.pix_expira_em == criado + timedelta(minutes=30)
+        assert pago.pago_em == criado
+        assert pago.liberar_ate >= antes + timedelta(days=7) - timedelta(seconds=5)
+        assert finalizado.liberar_ate is None
+
+        papeis = [e.ator_papel for e in db.query(models.PedidoEvento).order_by(models.PedidoEvento.id)]
+        assert papeis == ["sistema", "comprador", "vendedor"]
+        assert db.query(models.Usuario).filter(models.Usuario.is_admin.is_(True)).count() == 0
+
+        # O Pix antigo (de dias atrás) expira na primeira varredura e devolve o estoque.
+        assert crud.processar_prazos(db) == {"pix_expirados": 1, "liberados_automaticamente": 0}
+        db.expire_all()
+        assert db.get(models.Pedido, 1).status == models.StatusPedido.CANCELADO
+        assert db.get(models.Anuncio, 1).estoque == 1
+
+    # Volta para a 0002 (só é permitido sem pedidos nos estados novos) e sobe de novo.
+    _downgrade_ate(engine, "0002_anuncios_pedidos")
+    assert "pix_expira_em" not in {c["name"] for c in inspect(engine).get_columns("pedidos")}
+    migrar(engine)
+    assert _versao(engine) == HEAD
+
+
+@pytest.mark.skipif(not PG_URL, reason="precisa de Postgres (TEST_POSTGRES_URL)")
+def test_processador_de_prazos_em_varios_workers_nao_processa_duas_vezes(engine):
+    """4 "workers" varrendo ao mesmo tempo: cada Pix vencido é cancelado uma única vez."""
+    if engine.dialect.name != "postgresql":
+        pytest.skip("só no Postgres")
+    migrar(engine)
+    Sessao = sessionmaker(bind=engine)
+    vencido = agora_utc() - timedelta(minutes=1)
+    with Sessao() as db:
+        v = models.Usuario(nome="V", email="v@x.com", senha_hash="h")
+        c = models.Usuario(nome="C", email="c@x.com", senha_hash="h")
+        db.add_all([v, c])
+        db.flush()
+        a = models.Anuncio(vendedor_id=v.id, titulo="X", categoria="geral",
+                           preco_centavos=1000, estoque=0, ativo=True)
+        db.add(a)
+        db.flush()
+        for _ in range(300):
+            p = models.Pedido(anuncio_id=a.id, comprador_id=c.id, vendedor_id=v.id, valor_centavos=1000,
+                              status=models.StatusPedido.AGUARDANDO_PAGAMENTO, pix_expira_em=vencido)
+            db.add(p)
+        db.commit()
+        anuncio_id = a.id
+
+    largada = threading.Barrier(4)
+    totais = []
+
+    def worker():
+        with Sessao() as db:
+            largada.wait()
+            totais.append(crud.processar_prazos(db, lote=25)["pix_expirados"])
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert sum(totais) == 300
+    with Sessao() as db:
+        assert db.get(models.Anuncio, anuncio_id).estoque == 300   # cada unidade devolvida uma vez
+        assert db.query(models.PedidoEvento).filter_by(para_status="cancelado").count() == 300
+
+
+def test_downgrade_da_0003_recusa_se_houver_pedidos_nos_estados_novos(engine):
+    migrar(engine)
+    Sessao = sessionmaker(bind=engine)
+    with Sessao() as db:
+        v = models.Usuario(nome="V", email="v@x.com", senha_hash="h")
+        db.add(v)
+        db.flush()
+        a = models.Anuncio(vendedor_id=v.id, titulo="X", categoria="geral", preco_centavos=100, estoque=1, ativo=True)
+        db.add(a)
+        db.flush()
+        db.add(models.Pedido(anuncio_id=a.id, comprador_id=v.id, vendedor_id=v.id, valor_centavos=100,
+                             status=models.StatusPedido.EM_DISPUTA))
+        db.commit()
+    with pytest.raises(RuntimeError, match="disputa ou estornados"):
+        _downgrade_ate(engine, "0002_anuncios_pedidos")
+    assert _versao(engine) == HEAD
+
+
+def test_comando_de_admin_promove_e_rebaixa(engine, monkeypatch, capsys):
+    from backend import admin
+    migrar(engine)
+    monkeypatch.setattr(admin, "SessionLocal", sessionmaker(bind=engine))
+    Sessao = sessionmaker(bind=engine)
+    with Sessao() as db:
+        db.add(models.Usuario(nome="M", email="Mediador@x.com", senha_hash="h"))
+        db.commit()
+
+    assert admin.main(["promover", "mediador@X.com"]) == 0
+    assert admin.listar_admins() == ["Mediador@x.com"]
+    assert admin.main(["rebaixar", "mediador@x.com"]) == 0
+    assert admin.listar_admins() == []
+    assert admin.main(["promover", "ninguem@x.com"]) == 1
+    assert admin.main(["qualquer"]) == 2
+
+
+# ---------------------------------------------------------------------------
+# Corridas no Postgres (cenários levantados na revisão de QA)
+# ---------------------------------------------------------------------------
+
+def _cenario_pg(engine):
+    if engine.dialect.name != "postgresql":
+        pytest.skip("só no Postgres")
+    migrar(engine)
+    Sessao = sessionmaker(bind=engine)
+    with Sessao() as db:
+        v = models.Usuario(nome="V", email="v@x.com", senha_hash="h")
+        c = models.Usuario(nome="C", email="c@x.com", senha_hash="h")
+        db.add_all([v, c])
+        db.commit()
+        return Sessao, v.id, c.id
+
+
+def _novo(Sessao, modelo, **campos):
+    with Sessao() as db:
+        obj = modelo(**campos)
+        db.add(obj)
+        db.commit()
+        return obj.id
+
+
+def _corrida(Sessao, funcoes):
+    largada = threading.Barrier(len(funcoes))
+    resultados = [None] * len(funcoes)
+
+    def rodar(i, f):
+        with Sessao() as db:
+            largada.wait()
+            try:
+                resultados[i] = ("ok", f(db))
+            except crud.AcaoRecusada as e:
+                resultados[i] = ("recusada", e.status_http)
+            except Exception as e:  # qualquer outra exceção é um defeito
+                resultados[i] = ("ERRO", repr(e))
+
+    threads = [threading.Thread(target=rodar, args=(i, f)) for i, f in enumerate(funcoes)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return resultados
+
+
+@pytest.mark.skipif(not PG_URL, reason="precisa de Postgres (TEST_POSTGRES_URL)")
+def test_corrida_pix_vencido_estoque_volta_uma_unica_vez(engine):
+    """Dois processadores, cancelamento e pagamento ao mesmo tempo num Pix vencido."""
+    Sessao, V, C = _cenario_pg(engine)
+    for _ in range(15):
+        aid = _novo(Sessao, models.Anuncio, vendedor_id=V, titulo="X", categoria="geral",
+                    preco_centavos=1000, estoque=0, ativo=True)
+        pid = _novo(Sessao, models.Pedido, anuncio_id=aid, comprador_id=C, vendedor_id=V, valor_centavos=1000,
+                    status=models.StatusPedido.AGUARDANDO_PAGAMENTO,
+                    pix_expira_em=agora_utc() - timedelta(seconds=1))
+        resultados = _corrida(Sessao, [
+            lambda db: crud.processar_prazos(db),
+            lambda db: crud.processar_prazos(db),
+            lambda db, pid=pid: crud.cancelar_pedido(db, pid, C).status.value,
+            lambda db, pid=pid: crud.confirmar_pagamento_pix(db, pid, C).status.value,
+        ])
+        assert not [r for r in resultados if r[0] == "ERRO"], resultados
+        with Sessao() as db:
+            assert db.get(models.Anuncio, aid).estoque == 1, resultados
+            assert db.query(models.PedidoEvento).filter_by(pedido_id=pid, para_status="cancelado").count() == 1
+
+
+@pytest.mark.skipif(not PG_URL, reason="precisa de Postgres (TEST_POSTGRES_URL)")
+def test_corrida_no_fim_do_prazo_so_uma_saida_do_escrow(engine):
+    """Processador, disputa, estorno e liberação no mesmo instante: só um vence."""
+    Sessao, V, C = _cenario_pg(engine)
+    for i in range(15):
+        aid = _novo(Sessao, models.Anuncio, vendedor_id=V, titulo="X", categoria="geral",
+                    preco_centavos=1000, estoque=0, ativo=True)
+        # metade com o prazo já vencido, metade ainda em dia
+        pid = _novo(Sessao, models.Pedido, anuncio_id=aid, comprador_id=C, vendedor_id=V, valor_centavos=1000,
+                    status=models.StatusPedido.PAGAMENTO_RETIDO, codigo_verificacao="123456",
+                    liberar_ate=agora_utc() + timedelta(seconds=-5 if i % 2 else 5))
+        resultados = _corrida(Sessao, [
+            lambda db: crud.processar_prazos(db),
+            lambda db, pid=pid: crud.abrir_disputa(db, pid, C, "nao recebi").status.value,
+            lambda db, pid=pid: crud.estornar_pelo_vendedor(db, pid, V, "sem estoque").status.value,
+            lambda db, pid=pid: crud.validar_entrega_e_liberar(db, pid, "123456") is not None,
+        ])
+        assert not [r for r in resultados if r[0] == "ERRO"], resultados
+        with Sessao() as db:
+            saidas = db.query(models.PedidoEvento).filter_by(pedido_id=pid, de_status="pagamento_retido").count()
+            assert saidas == 1, resultados
+
+
+@pytest.mark.skipif(not PG_URL, reason="precisa de Postgres (TEST_POSTGRES_URL)")
+def test_processador_pula_pedido_travado_em_vez_de_esperar(engine):
+    """
+    Um pedido vencido que outra transação está mexendo (lock de linha) é
+    pulado e fica para a próxima rodada; os demais são processados na hora.
+    """
+    Sessao, V, C = _cenario_pg(engine)
+    aid = _novo(Sessao, models.Anuncio, vendedor_id=V, titulo="X", categoria="geral",
+                preco_centavos=1000, estoque=0, ativo=True)
+    vencido = agora_utc() - timedelta(minutes=1)
+    ids = [_novo(Sessao, models.Pedido, anuncio_id=aid, comprador_id=C, vendedor_id=V, valor_centavos=1000,
+                 status=models.StatusPedido.AGUARDANDO_PAGAMENTO, pix_expira_em=vencido) for _ in range(3)]
+
+    with engine.connect() as outra_transacao:
+        outra_transacao.execute(text("SET lock_timeout = '3s'"))
+        outra_transacao.execute(text("SELECT id FROM pedidos WHERE id = :i FOR UPDATE"), {"i": ids[0]})
+        resultado = []
+        t = threading.Thread(target=lambda: resultado.append(crud.processar_prazos(Sessao())))
+        t.start()
+        t.join(timeout=5)
+        assert not t.is_alive(), "o processador ficou esperando o lock em vez de pular o pedido"
+        assert resultado == [{"pix_expirados": 2, "liberados_automaticamente": 0}]
+        outra_transacao.rollback()
+
+    with Sessao() as db:
+        assert crud.processar_prazos(db)["pix_expirados"] == 1   # o pulado é processado na rodada seguinte
+
+
+@pytest.mark.skipif(not PG_URL, reason="precisa de Postgres (TEST_POSTGRES_URL)")
+def test_varios_processadores_juntos_nao_dao_deadlock(engine):
+    """Muitos Pix vencidos em vários anúncios, 4 processadores ao mesmo tempo (como os workers no deploy)."""
+    Sessao, V, C = _cenario_pg(engine)
+    anuncios = [_novo(Sessao, models.Anuncio, vendedor_id=V, titulo="X", categoria="geral",
+                      preco_centavos=1000, estoque=0, ativo=True) for _ in range(10)]
+    vencido = agora_utc() - timedelta(minutes=1)
+    with Sessao() as db:
+        for i in range(600):
+            db.add(models.Pedido(anuncio_id=anuncios[(i * 7) % 10], comprador_id=C, vendedor_id=V,
+                                 valor_centavos=1000, status=models.StatusPedido.AGUARDANDO_PAGAMENTO,
+                                 pix_expira_em=vencido))
+        db.commit()
+    resultados = _corrida(Sessao, [lambda db: crud.processar_prazos(db, lote=50) for _ in range(4)])
+    assert all(r[0] == "ok" for r in resultados), resultados
+    assert sum(r[1]["pix_expirados"] for r in resultados) == 600
+    with Sessao() as db:
+        assert sum(db.get(models.Anuncio, a).estoque for a in anuncios) == 600
+
+
+@pytest.mark.skipif(not PG_URL, reason="precisa de Postgres (TEST_POSTGRES_URL)")
+def test_so_um_processador_por_vez(engine):
+    """Se outro processo está com a vez (advisory lock), esta rodada é pulada, sem esperar."""
+    Sessao, V, C = _cenario_pg(engine)
+    aid = _novo(Sessao, models.Anuncio, vendedor_id=V, titulo="X", categoria="geral",
+                preco_centavos=1000, estoque=0, ativo=True)
+    _novo(Sessao, models.Pedido, anuncio_id=aid, comprador_id=C, vendedor_id=V, valor_centavos=1000,
+          status=models.StatusPedido.AGUARDANDO_PAGAMENTO, pix_expira_em=agora_utc() - timedelta(minutes=1))
+
+    with engine.connect() as outro_worker:
+        outro_worker.execute(text("SELECT pg_advisory_lock(:k)"), {"k": crud._LOCK_PRAZOS})
+        with Sessao() as db:
+            assert crud.processar_prazos(db) == {"pix_expirados": 0, "liberados_automaticamente": 0}
+        outro_worker.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": crud._LOCK_PRAZOS})
+        outro_worker.commit()
+
+    with Sessao() as db:
+        assert crud.processar_prazos(db)["pix_expirados"] == 1
+
+
+@contextmanager
+def _fuso(nome):
+    antigo = os.environ.get("TZ")
+    os.environ["TZ"] = nome
+    time.tzset()
+    try:
+        yield
+    finally:
+        if antigo is None:
+            os.environ.pop("TZ")
+        else:
+            os.environ["TZ"] = antigo
+        time.tzset()
+
+
+@pytest.fixture
+def fuso_de_manaus():
+    """Faz o processo rodar no fuso de Manaus (UTC-4) durante o teste."""
+    with _fuso("America/Manaus"):
+        yield
+
+
+@pytest.fixture
+def fuso_utc():
+    """Servidor em UTC (como no Render e no CI): a 0003 não precisa converter datas."""
+    with _fuso("UTC"):
+        yield
+
+
+def test_0003_converte_datas_da_hora_local_para_utc(engine, fuso_de_manaus):
+    """Um banco antigo de uma máquina em Manaus guardou hora local; depois da 0003, tudo é UTC."""
+    _upgrade_ate(engine, "0002_anuncios_pedidos")
+    hora_local = datetime(2026, 12, 16, 11, 0, 0)
+    with engine.begin() as c:
+        c.execute(text("INSERT INTO usuarios (id, nome, email, senha_hash) VALUES (1, 'V', 'v@x.com', 'h'), (2, 'C', 'c@x.com', 'h')"))
+        c.execute(text("INSERT INTO anuncios (id, vendedor_id, titulo, categoria, preco_centavos, estoque, ativo, criado_em) "
+                       "VALUES (1, 1, 'A', 'geral', 100, 0, true, :d)"), {"d": hora_local})
+        c.execute(text("INSERT INTO pedidos (id, anuncio_id, comprador_id, vendedor_id, valor_centavos, status, "
+                       "criado_em, atualizado_em) VALUES (1, 1, 2, 1, 100, 'aguardando_pagamento', :d, :d)"),
+                  {"d": hora_local})
+        c.execute(text("INSERT INTO pedido_eventos (pedido_id, para_status, ator_id, criado_em) "
+                       "VALUES (1, 'aguardando_pagamento', 2, :d)"), {"d": hora_local})
+
+    migrar(engine)
+
+    em_utc = datetime(2026, 12, 16, 15, 0, 0)
+    with sessionmaker(bind=engine)() as db:
+        assert db.get(models.Anuncio, 1).criado_em == em_utc
+        pedido = db.get(models.Pedido, 1)
+        assert pedido.criado_em == em_utc and pedido.atualizado_em == em_utc
+        assert pedido.pix_expira_em == em_utc + timedelta(minutes=30)
+        assert db.query(models.PedidoEvento).one().criado_em == em_utc
+
+    _downgrade_ate(engine, "0002_anuncios_pedidos")   # e a volta desfaz a conversão
+    with engine.connect() as c:
+        valor = c.execute(text("SELECT criado_em FROM anuncios WHERE id = 1")).scalar_one()
+    assert (datetime.fromisoformat(valor) if isinstance(valor, str) else valor) == hora_local
