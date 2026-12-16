@@ -613,6 +613,43 @@ async function mostrarModalPix(cobrancas) {
     }
 }
 
+const NOMES_STATUS = {
+    aguardando_pagamento: ['Aguardando Pix', 'var(--text-muted)'],
+    pagamento_retido: ['Pago · em escrow', '#ffc107'],
+    em_disputa: ['Em disputa', '#ff9800'],
+    finalizado: ['Recebido', 'var(--primary)'],
+    cancelado: ['Cancelado', 'var(--text-muted)'],
+    estornado: ['Reembolsado', '#4fc3f7']
+};
+
+async function carregarVendas(uid) {
+    const tbody = document.getElementById('lista-minhas-vendas');
+    if (!tbody) return;
+    try {
+        const res = await fetch(`${API_BASE}/vendedor/${uid}/vendas`, { headers: authHeaders() });
+        if (!res.ok) throw new Error();
+        const vendas = await res.json();
+        if (vendas.length === 0) {
+            tbody.innerHTML = '<tr><td colspan="4" class="text-center" style="color:var(--text-muted)">Nenhuma venda ainda.</td></tr>';
+            return;
+        }
+        tbody.innerHTML = vendas.map(v => {
+            const [nome, cor] = NOMES_STATUS[v.status] || [v.status, 'var(--text-muted)'];
+            const podeReembolsar = v.status === 'pagamento_retido' || v.status === 'em_disputa';
+            return `
+                <tr>
+                    <td>${esc(v.titulo)}<br><small style="color:var(--text-muted)">${esc(v.comprador_nome)}</small></td>
+                    <td style="font-weight:bold; color:var(--primary)">${formatMoney(v.valor)}</td>
+                    <td><span class="status-badge" style="color:${cor}">${esc(nome)}</span>
+                        ${v.motivo_disputa ? `<br><small style="color:#ff9800">“${esc(v.motivo_disputa)}”</small>` : ''}</td>
+                    <td>${podeReembolsar ? `<button class="btn-acao-secundaria" onclick="reembolsarVenda(${Number(v.id)})">Reembolsar</button>` : ''}</td>
+                </tr>`;
+        }).join('');
+    } catch (e) {
+        tbody.innerHTML = '<tr><td colspan="4" class="text-center" style="color:#ff5555">Não foi possível carregar as vendas.</td></tr>';
+    }
+}
+
 async function carregarDashboard() {
     const uid = localStorage.getItem('usuario_id');
     try {
@@ -625,6 +662,8 @@ async function carregarDashboard() {
             // "6 vendidos" com saldo R$ 0,00.
             document.getElementById('dash-count').innerText = dataTotal.itens_vendidos ?? 0;
         }
+
+        carregarVendas(uid);
 
         // Painel do próprio vendedor: anúncios com estoque e resumo das
         // vendas de cada um (rota autenticada; a lista pública não traz isso).
@@ -709,6 +748,86 @@ async function liberarPagamento(id) {
     } catch (e) { Swal.fire({title: 'Erro', text: 'Falha na conexão.', icon: 'error', background: '#202024', color: '#e1e1e6'}); }
 }
 
+function formatHora(iso) {
+    return new Date(iso).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+}
+
+function formatData(iso) {
+    return new Date(iso).toLocaleDateString('pt-BR');
+}
+
+function recarregarPedidos() {
+    carregarPedidos('grid-pedidos-page');
+    carregarPedidos('grid-meus-pedidos');
+}
+
+const SWAL_TEMA = { background: '#202024', color: '#e1e1e6', confirmButtonColor: '#00bf63' };
+
+// Chama uma ação do escrow e mostra o resultado (sucesso ou a mensagem do servidor).
+async function acaoDoPedido(url, corpo, sucesso) {
+    try {
+        const res = await fetch(`${API_BASE}${url}`, {
+            method: 'POST',
+            headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+            body: corpo ? JSON.stringify(corpo) : undefined
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+            Swal.fire({ ...SWAL_TEMA, icon: 'error', title: 'Não foi possível', text: msgErro(data, 'Tente novamente.') });
+            return false;
+        }
+        Toast.fire({ icon: 'success', title: sucesso });
+        return true;
+    } catch (e) {
+        Swal.fire({ ...SWAL_TEMA, icon: 'error', title: 'Erro', text: 'Falha na conexão.' });
+        return false;
+    }
+}
+
+async function pedirMotivo(titulo, texto, placeholder) {
+    const { value } = await Swal.fire({
+        ...SWAL_TEMA,
+        title: titulo,
+        text: texto,
+        input: 'textarea',
+        inputPlaceholder: placeholder,
+        inputAttributes: { maxlength: 500 },
+        showCancelButton: true,
+        confirmButtonText: 'Enviar',
+        cancelButtonText: 'Voltar',
+        cancelButtonColor: '#d33',
+        inputValidator: v => (!v || v.trim().length < 5) ? 'Explique em pelo menos 5 caracteres.' : undefined
+    });
+    return value ? value.trim() : null;
+}
+
+async function cancelarPedido(id) {
+    const { isConfirmed } = await Swal.fire({
+        ...SWAL_TEMA, icon: 'question', title: 'Cancelar este pedido?',
+        text: 'O Pix deixa de valer e o item volta para a loja.',
+        showCancelButton: true, confirmButtonText: 'Cancelar pedido', cancelButtonText: 'Voltar', cancelButtonColor: '#d33'
+    });
+    if (isConfirmed && await acaoDoPedido(`/pedidos/${id}/cancelar`, null, 'Pedido cancelado')) recarregarPedidos();
+}
+
+async function abrirDisputa(id) {
+    const motivo = await pedirMotivo(
+        'Abrir disputa',
+        'O dinheiro continua retido e a liberação automática fica suspensa até o vendedor reembolsar ou a mediação decidir.',
+        'Ex.: não recebi o acesso ao curso'
+    );
+    if (motivo && await acaoDoPedido(`/pedidos/${id}/disputa`, { motivo }, 'Disputa aberta')) recarregarPedidos();
+}
+
+async function reembolsarVenda(id) {
+    const motivo = await pedirMotivo(
+        'Reembolsar o comprador',
+        'O valor retido volta para o comprador. Essa ação não pode ser desfeita.',
+        'Ex.: produto fora de estoque'
+    );
+    if (motivo && await acaoDoPedido(`/pedidos/${id}/estornar`, { motivo }, 'Comprador reembolsado')) carregarDashboard();
+}
+
 async function pagarPedido(id) {
     try {
         const res = await fetch(`${API_BASE}/pedidos/${id}/pix/confirmar`, {
@@ -717,6 +836,7 @@ async function pagarPedido(id) {
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
+            recarregarPedidos();   // ex.: o Pix expirou e o pedido virou "cancelado"
             return Swal.fire({ title: 'Não foi possível confirmar', text: msgErro(data, 'Tente novamente.'), icon: 'error', background: '#202024', color: '#e1e1e6' });
         }
         Swal.fire({
@@ -820,25 +940,38 @@ async function carregarPedidos(containerId = 'grid-pedidos-page') {
         }
 
         pedidos.forEach(pedido => {
+            const id = Number(pedido.id);
             let detalhe;
             if (pedido.status === 'aguardando_pagamento') {
-                // Antes o aviso dizia "finalize o pagamento em Meus Pedidos",
-                // mas aqui não havia botão para isso: o pedido ficava preso.
                 detalhe = `
-                    <p class="pedido-status" style="color:#ffc107;">⏳ Aguardando confirmação do Pix</p>
-                    <button class="btn-liberar" onclick="pagarPedido(${Number(pedido.id)})">
+                    <p class="pedido-status" style="color:#ffc107;">⏳ Aguardando o Pix${pedido.pix_expira_em ? ` · expira às ${esc(formatHora(pedido.pix_expira_em))}` : ''}</p>
+                    <button class="btn-liberar" onclick="pagarPedido(${id})">
                         <i class="fas fa-qrcode"></i> Já paguei (simular)
-                    </button>`;
+                    </button>
+                    <button class="btn-acao-secundaria" onclick="cancelarPedido(${id})">Cancelar pedido</button>`;
             } else if (pedido.status === 'pagamento_retido') {
                 detalhe = `
                     <p class="pedido-status" style="color:#ffc107;">🔑 Código de liberação: <strong style="font-size:16px">${esc(pedido.codigo_verificacao)}</strong></p>
-                    <button class="btn-liberar" onclick="liberarPagamento(${Number(pedido.id)})">
+                    ${pedido.liberar_ate ? `<p class="pedido-prazo">Liberação automática ao vendedor em ${esc(formatData(pedido.liberar_ate))}, se você não abrir disputa.</p>` : ''}
+                    <button class="btn-liberar" onclick="liberarPagamento(${id})">
                         <i class="fas fa-check"></i> Confirmar recebimento
+                    </button>
+                    <button class="btn-acao-secundaria" onclick="abrirDisputa(${id})">Tive um problema</button>`;
+            } else if (pedido.status === 'em_disputa') {
+                detalhe = `
+                    <p class="pedido-status" style="color:#ff9800;">⚖️ Em disputa: o dinheiro segue retido até o vendedor reembolsar ou a mediação decidir.</p>
+                    <p class="pedido-prazo">Resolveu com o vendedor? Libere com o código <strong>${esc(pedido.codigo_verificacao)}</strong>.</p>
+                    <button class="btn-liberar" onclick="liberarPagamento(${id})">
+                        <i class="fas fa-check"></i> Encerrar disputa e liberar
                     </button>`;
             } else if (pedido.status === 'finalizado') {
                 detalhe = `
                     <p class="pedido-status" style="color:var(--primary);">✅ Transação finalizada</p>
                     <div class="conteudo-entregue">${esc(pedido.conteudo_digital)}</div>`;
+            } else if (pedido.status === 'estornado') {
+                detalhe = `<p class="pedido-status" style="color:#4fc3f7;">💸 Estornado: o valor foi devolvido a você.</p>`;
+            } else if (pedido.status === 'cancelado') {
+                detalhe = `<p class="pedido-status" style="color:var(--text-muted);">Cancelado (Pix não pago)</p>`;
             } else {
                 detalhe = `<p class="pedido-status" style="color:var(--text-muted);">${esc(pedido.status)}</p>`;
             }

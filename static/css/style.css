@@ -316,3 +316,9 @@ button { border: none; font-family: inherit; cursor: pointer; }
 @media (min-width: 769px) {
     .mobile-btn { display: none; }
 }
+
+/* Fase 2: ações secundárias do escrow (cancelar, disputa, reembolso) */
+.btn-acao-secundaria { width: 100%; margin-top: 8px; padding: 9px; background: transparent; border: 1px solid var(--border); color: var(--text-muted); border-radius: 4px; font-weight: 600; font-size: 13px; transition: 0.2s; cursor: pointer; }
+.btn-acao-secundaria:hover { border-color: #ff9800; color: #ff9800; }
+.ryzer-table .btn-acao-secundaria { width: auto; margin-top: 0; padding: 6px 12px; }
+.pedido-prazo { font-size: 12px; color: var(--text-muted); margin: 6px 0; }
