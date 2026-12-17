@@ -24,7 +24,27 @@ else:
     # (já aconteceu em produção na listagem da vitrine).
     # pool_recycle: renova conexões com mais de 5 min, antes do servidor
     # decidir fechá-las por conta própria.
-    engine = create_engine(url_banco, pool_pre_ping=True, pool_recycle=300)
+    #
+    # Timeouts de rede: sem eles, se o banco parar de responder (rede travada,
+    # não recusada), qualquer consulta — inclusive a do /health — ficava
+    # pendurada por minutos, segurando uma thread do servidor cada uma.
+    #   connect_timeout: desiste de abrir conexão depois de 5 s;
+    #   keepalives + tcp_user_timeout: derrubam em ~15 s uma conexão aberta
+    #   cujo outro lado sumiu.
+    engine = create_engine(
+        url_banco,
+        pool_pre_ping=True,
+        pool_recycle=300,
+        pool_timeout=10,
+        connect_args={
+            "connect_timeout": 5,
+            "keepalives": 1,
+            "keepalives_idle": 10,
+            "keepalives_interval": 5,
+            "keepalives_count": 3,
+            "tcp_user_timeout": 15000,
+        },
+    )
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()

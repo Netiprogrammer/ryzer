@@ -15,7 +15,7 @@ from fastapi.templating import Jinja2Templates
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from backend import crud, models, schemas, security
+from backend import crud, migracoes, models, schemas, security
 from backend.config import settings
 from backend.database import SessionLocal, get_db
 from backend.dinheiro import centavos_para_reais
@@ -66,7 +66,9 @@ async def lifespan(app: FastAPI):
 def _processar_prazos_uma_vez() -> dict:
     db = SessionLocal()
     try:
-        return crud.processar_prazos(db)
+        resultado = crud.processar_prazos(db)
+        resultado["tentativas_de_login_apagadas"] = crud.apagar_tentativas_antigas(db)
+        return resultado
     finally:
         db.close()
 
@@ -82,6 +84,27 @@ async def _laco_de_prazos():
         except Exception as e:  # um erro numa varredura não pode matar o laço
             print(f"⚠️  Falha ao processar prazos: {e}")
         await asyncio.sleep(settings.PRAZOS_INTERVALO_SEGUNDOS)
+
+
+if settings.SENTRY_DSN:
+    # Monitoramento de erros: toda exceção não tratada vira um alerta com
+    # stack trace, rota e versão. Desligado quando SENTRY_DSN está vazio.
+    import sentry_sdk
+
+    sentry_sdk.init(
+        dsn=settings.SENTRY_DSN,
+        environment=settings.AMBIENTE,
+        traces_sample_rate=0.0,         # só erros; sem rastreamento de desempenho
+        # Nunca envia o corpo das requisições: o do /login/ tem a senha.
+        max_request_body_size="never",
+        data_collection={
+            # Nem as variáveis locais de cada linha do stack trace: no login
+            # elas têm a senha digitada, e nos middlewares, o token "Bearer ...".
+            "stack_frame_variables": False,
+            "http_bodies": [],
+            "user_info": False,
+        },
+    )
 
 
 app = FastAPI(title="Ryzer Marketplace", lifespan=lifespan)
@@ -149,8 +172,15 @@ async def home(request: Request):
 
 @app.post("/login/", tags=["Usuários"])
 def login(dados: schemas.UsuarioLogin, db: Session = Depends(get_db)):
-    usuario = crud.get_usuario_by_email(db, email=dados.email)
-    if not usuario or not security.verificar_senha(dados.senha, usuario.senha_hash):
+    try:
+        usuario = crud.autenticar(db, dados.email, dados.senha)
+    except crud.LoginBloqueado as e:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Muitas tentativas de login. Tente de novo em {math.ceil(e.segundos / 60)} minuto(s).",
+            headers={"Retry-After": str(e.segundos)},
+        )
+    if not usuario:
         raise HTTPException(status_code=401, detail="E-mail ou senha incorretos.")
 
     token = security.criar_token_acesso(dados={"sub": str(usuario.id)})
@@ -475,6 +505,41 @@ def resolver_disputa(
     return _pedido_detalhe(pedido)
 
 
-@app.get("/health")
-def healthcheck():
-    return {"status": "Online"}
+@app.get("/health/vivo", tags=["Saúde"])
+def processo_vivo():
+    """
+    Liveness: o processo está de pé e respondendo. Não toca no banco — é o
+    caminho para o health check do Render. Um deploy com migração quebrada
+    nem chega aqui: a aplicação se recusa a subir (veja o lifespan) e o
+    Render mantém a versão anterior no ar.
+    """
+    return {"status": "ok"}
+
+
+@app.get("/health", tags=["Saúde"])
+async def healthcheck(db: Session = Depends(get_db)):
+    """
+    Prontidão: confere que o banco responde e que ele está na versão de
+    schema que este código espera (migração head). Responde 503 se não, e
+    nunca demora mais que HEALTH_TIMEOUT_SEGUNDOS — com o banco travado, a
+    consulta ficaria pendurada por minutos.
+
+    Use para conferir um deploy ou num monitor externo de tempos em tempos.
+    NÃO use como health check do Render: ele chama a cada poucos segundos, e
+    cada chamada acorda o banco (no Neon gratuito, isso consome a cota de
+    computação). Para o Render, use /health/vivo — veja docs/DEPLOY.md.
+    """
+    esperado = migracoes.versao_esperada()
+    try:
+        atual = await asyncio.wait_for(
+            run_in_threadpool(migracoes.versao_atual, db), timeout=settings.HEALTH_TIMEOUT_SEGUNDOS
+        )
+    except Exception as e:
+        print(f"⚠️  /health: banco indisponível ({type(e).__name__}: {e})")
+        return JSONResponse(status_code=503, content={"status": "erro", "banco": "indisponível"})
+    if atual != esperado:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "erro", "banco": "ok", "migracao": atual, "esperada": esperado},
+        )
+    return {"status": "ok", "banco": "ok", "migracao": atual}

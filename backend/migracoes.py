@@ -8,16 +8,29 @@ Três situações possíveis ao subir:
    executá-la e seguimos a partir dali — é o caso da produção no Neon.
 3. Banco já versionado: aplica só o que estiver pendente (ou nada).
 """
+from functools import lru_cache
 from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
 from alembic.migration import MigrationContext
+from alembic.script import ScriptDirectory
 from sqlalchemy import inspect
 from sqlalchemy.engine import Engine
 
 BASELINE = "0001_baseline_legado"
 _RAIZ = Path(__file__).resolve().parent.parent
+
+
+@lru_cache(maxsize=1)
+def versao_esperada() -> str:
+    """A revisão mais nova que este código conhece (o "head" das migrações)."""
+    return ScriptDirectory.from_config(_config()).get_current_head()
+
+
+def versao_atual(db) -> str | None:
+    """Revisão em que o banco está (None se nunca foi migrado)."""
+    return MigrationContext.configure(db.connection()).get_current_revision()
 
 
 def _config() -> Config:

@@ -11,3 +11,4 @@ psycopg2-binary
 gunicorn
 jinja2
 qrcode[pil]
+sentry-sdk>=3,<4

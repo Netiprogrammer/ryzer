@@ -246,10 +246,10 @@ def test_rotas_protegidas_exigem_token_valido(client):
 # Saúde da aplicação
 # ---------------------------------------------------------------------------
 
-def test_healthcheck(client):
-    res = client.get("/health")
+def test_healthcheck_vivo(client):
+    res = client.get("/health/vivo")
     assert res.status_code == 200
-    assert res.json() == {"status": "Online"}
+    assert res.json() == {"status": "ok"}
 
 
 def test_home_page_carrega(client):
