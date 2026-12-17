@@ -15,13 +15,33 @@ oauth2_scheme = OAuth2PasswordBearer(tokenUrl="login")
 
 def gerar_senha_hash(senha: str) -> str:
     senha_bytes = senha.encode('utf-8')
-    salt = bcrypt.gensalt()
+    salt = bcrypt.gensalt(rounds=settings.BCRYPT_ROUNDS)
     return bcrypt.hashpw(senha_bytes, salt).decode('utf-8')
 
 def verificar_senha(senha_pura: str, senha_hash: str) -> bool:
     try:
         return bcrypt.checkpw(senha_pura.encode('utf-8'), senha_hash.encode('utf-8'))
     except Exception:
+        return False
+
+# Hash descartável, com o mesmo custo dos hashes reais. Quando o e-mail não
+# existe, o login compara a senha com ele mesmo assim: a resposta demora o
+# mesmo tanto, e ninguém descobre quais e-mails têm conta medindo o tempo.
+_HASH_FALSO = bcrypt.hashpw(b"ryzer-hash-falso", bcrypt.gensalt(rounds=settings.BCRYPT_ROUNDS)).decode()
+
+def gastar_tempo_de_verificacao(senha_pura: str) -> None:
+    verificar_senha(senha_pura, _HASH_FALSO)
+
+def precisa_refazer_hash(senha_hash: str) -> bool:
+    """
+    O hash foi feito com um custo diferente do configurado? (ex.: "$2b$10$..."
+    com BCRYPT_ROUNDS=12). Refazemos no próximo login certo: senão, depois de
+    mudar o custo, contas antigas e e-mails inexistentes levariam tempos
+    diferentes no login — e o tempo voltaria a revelar quem tem conta.
+    """
+    try:
+        return int(senha_hash.split("$")[2]) != settings.BCRYPT_ROUNDS
+    except (IndexError, ValueError):
         return False
 
 def criar_token_acesso(dados: dict) -> str:

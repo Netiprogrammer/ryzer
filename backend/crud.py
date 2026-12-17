@@ -1,4 +1,5 @@
 import base64
+import math
 import secrets
 import uuid
 from collections import Counter
@@ -45,6 +46,99 @@ def create_usuario(db: Session, usuario: schemas.UsuarioCreate):
     db.commit()
     db.refresh(db_usuario)
     return db_usuario
+
+
+# =========================================================
+# PROTEÇÃO DO LOGIN
+# =========================================================
+
+def _inicio_da_janela() -> datetime:
+    return agora_utc() - timedelta(minutes=settings.LOGIN_JANELA_MINUTOS)
+
+
+def falhas_de_login_recentes(db: Session, email: str) -> list[datetime]:
+    """Horários das falhas de login deste e-mail dentro da janela (mais antiga primeiro)."""
+    T = models.TentativaLogin
+    return [
+        criado for (criado,) in db.query(T.criado_em)
+        .filter(T.email == email.strip().lower(), T.criado_em > _inicio_da_janela())
+        .order_by(T.criado_em)
+    ]
+
+
+def registrar_falha_de_login(db: Session, email: str) -> None:
+    db.add(models.TentativaLogin(email=email.strip().lower()))
+    db.commit()
+
+
+def limpar_falhas_de_login(db: Session, email: str) -> None:
+    """Login certo zera o contador do e-mail."""
+    db.query(models.TentativaLogin).filter(models.TentativaLogin.email == email.strip().lower()).delete()
+    db.commit()
+
+
+class LoginBloqueado(Exception):
+    def __init__(self, segundos: int):
+        super().__init__(f"login bloqueado por {segundos}s")
+        self.segundos = segundos
+
+
+def _travar_email_para_login(db: Session, email: str) -> None:
+    """
+    Fila única por e-mail (Postgres): conferir o contador, testar a senha e
+    registrar a falha viram uma operação só. Sem isso, 200 tentativas
+    simultâneas liam "9 falhas" ao mesmo tempo e todas testavam a senha
+    (a revisão de QA conseguiu 68 testes contra um limite de 10). O lock é
+    de transação: some sozinho no commit/rollback.
+    """
+    if db.get_bind().dialect.name == "postgresql":
+        db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:chave))"), {"chave": f"login:{email}"})
+
+
+def autenticar(db: Session, email: str, senha: str) -> models.Usuario | None:
+    """
+    Login com limite de tentativas. Devolve o usuário (senha certa) ou None
+    (e-mail/senha errados); levanta LoginBloqueado se houve falhas demais.
+    """
+    email = email.strip().lower()
+    _travar_email_para_login(db, email)
+
+    # 1. Muitas falhas recentes? Recusa antes de testar a senha — senão o
+    #    bloqueio não impediria a adivinhação.
+    falhas = falhas_de_login_recentes(db, email)
+    if len(falhas) >= settings.LOGIN_MAX_FALHAS:
+        # Libera quando a falha mais antiga que conta sair da janela.
+        libera_em = falhas[-settings.LOGIN_MAX_FALHAS] + timedelta(minutes=settings.LOGIN_JANELA_MINUTOS)
+        db.rollback()  # solta o lock do e-mail
+        raise LoginBloqueado(max(1, math.ceil((libera_em - agora_utc()).total_seconds())))
+
+    # 2. Testa a senha. E-mail sem conta gasta o mesmo tempo (hash falso).
+    usuario = get_usuario_by_email(db, email=email)
+    if usuario:
+        senha_ok = security.verificar_senha(senha, usuario.senha_hash)
+    else:
+        security.gastar_tempo_de_verificacao(senha)
+        senha_ok = False
+
+    if not senha_ok:
+        registrar_falha_de_login(db, email)   # commit: solta o lock
+        return None
+
+    if falhas:
+        db.query(models.TentativaLogin).filter(models.TentativaLogin.email == email).delete()
+    if security.precisa_refazer_hash(usuario.senha_hash):
+        usuario.senha_hash = security.gerar_senha_hash(senha)
+    db.commit()
+    return usuario
+
+
+def apagar_tentativas_antigas(db: Session) -> int:
+    """Faxina: falhas fora da janela não servem para mais nada."""
+    apagadas = db.query(models.TentativaLogin).filter(
+        models.TentativaLogin.criado_em <= _inicio_da_janela()
+    ).delete()
+    db.commit()
+    return apagadas
 
 
 # =========================================================
@@ -324,6 +418,11 @@ def criar_pedido_pix(db: Session, anuncio_id: int, comprador_id: int) -> dict:
         # Ninguém compra o próprio anúncio (senão dava pra "vender" pra si
         # mesmo e inflar o saldo/itens vendidos sem comprador de verdade).
         raise AcaoRecusada("Você não pode comprar o seu próprio anúncio.", 400)
+    if anuncio.ativo and anuncio.estoque <= 0:
+        # Sem estoque, mas talvez preso em reservas cujo Pix já venceu e que o
+        # processador (que roda de tempos em tempos) ainda não varreu:
+        # recupera essas unidades agora, com o anúncio já travado.
+        _expirar_reservas_vencidas(db, anuncio)
     if not anuncio.ativo or anuncio.estoque <= 0:
         raise AcaoRecusada("Este anúncio não está mais disponível.", 409)
 
@@ -356,6 +455,25 @@ def criar_pedido_pix(db: Session, anuncio_id: int, comprador_id: int) -> dict:
     db.commit()
     db.refresh(pedido)
     return {"pedido": pedido, "qr_code_base64": _gerar_qr_code_base64(pedido.pix_copia_cola)}
+
+
+def _expirar_reservas_vencidas(db: Session, anuncio: models.Anuncio) -> None:
+    """
+    Cancela os Pix vencidos de UM anúncio e devolve as unidades a ele. Quem
+    chama já travou o anúncio; os pedidos são lidos com SKIP LOCKED (um que
+    esteja sendo pago neste instante fica para depois).
+    """
+    P = models.Pedido
+    vencidos = db.execute(
+        select(P).where(
+            P.anuncio_id == anuncio.id,
+            P.status == StatusPedido.AGUARDANDO_PAGAMENTO,
+            P.pix_expira_em <= _agora(),
+        ).with_for_update(skip_locked=True).execution_options(populate_existing=True)
+    ).scalars().all()
+    for pedido in vencidos:
+        _transicionar(db, pedido, StatusPedido.CANCELADO, ator_id=None, papel=SISTEMA, motivo="pix_expirado")
+    anuncio.estoque += len(vencidos)
 
 
 def _pedido_travado(db: Session, pedido_id: int) -> models.Pedido | None:

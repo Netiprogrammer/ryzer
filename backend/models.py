@@ -192,6 +192,20 @@ class Pedido(Base):
     eventos = relationship("PedidoEvento", back_populates="pedido", order_by="PedidoEvento.id")
 
 
+class TentativaLogin(Base):
+    """
+    Cada login com senha errada vira uma linha. Fica no banco (e não na
+    memória do processo) porque são 4 workers: um contador em memória seria
+    dividido por 4 e zerado a cada deploy. Linhas antigas são apagadas pelo
+    processador em segundo plano.
+    """
+    __tablename__ = "tentativas_login"
+
+    id = Column(Integer, primary_key=True)
+    email = Column(String, nullable=False, index=True)  # sempre minúsculo
+    criado_em = Column(DateTime, default=agora_utc, nullable=False, index=True)
+
+
 class PedidoEvento(Base):
     """
     Histórico (trilha de auditoria) de cada mudança de status de um pedido:

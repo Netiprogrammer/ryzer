@@ -4,6 +4,9 @@ import os
 # subida da aplicação não deve migrar/semear o banco "de verdade".
 os.environ["PREPARAR_BANCO_NO_STARTUP"] = "false"
 os.environ["PROCESSAR_PRAZOS_EM_SEGUNDO_PLANO"] = "false"
+# bcrypt barato só nos testes (o padrão, 12, deixava a suíte em minutos)
+os.environ["BCRYPT_ROUNDS"] = "4"
+os.environ["AMBIENTE"] = "testes"
 os.environ.setdefault("SECRET_KEY", "chave-so-para-testes")
 
 import pytest  # noqa: E402

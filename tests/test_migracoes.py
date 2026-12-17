@@ -653,3 +653,40 @@ def test_0003_converte_datas_da_hora_local_para_utc(engine, fuso_de_manaus):
     with engine.connect() as c:
         valor = c.execute(text("SELECT criado_em FROM anuncios WHERE id = 1")).scalar_one()
     assert (datetime.fromisoformat(valor) if isinstance(valor, str) else valor) == hora_local
+
+
+@pytest.mark.skipif(not PG_URL, reason="precisa de Postgres (TEST_POSTGRES_URL)")
+def test_rajada_de_logins_simultaneos_nao_fura_o_limite(engine):
+    """
+    60 tentativas erradas ao mesmo tempo para o mesmo e-mail: no máximo
+    LOGIN_MAX_FALHAS chegam a testar a senha; o resto é bloqueado.
+    (Antes da correção, a revisão de QA conseguiu 68 testes de senha com limite 10.)
+    """
+    from backend.config import settings
+
+    Sessao, _, _ = _cenario_pg(engine)
+    resultados = _corrida_login(Sessao, 60)
+    testadas = resultados.count("senha_testada")
+    assert testadas == settings.LOGIN_MAX_FALHAS, resultados
+    assert resultados.count("bloqueado") == 60 - testadas
+
+
+def _corrida_login(Sessao, n):
+    largada = threading.Barrier(n)
+    resultados = []
+
+    def tentar():
+        with Sessao() as db:
+            largada.wait()
+            try:
+                crud.autenticar(db, "v@x.com", "chute-errado")
+                resultados.append("senha_testada")
+            except crud.LoginBloqueado:
+                resultados.append("bloqueado")
+
+    threads = [threading.Thread(target=tentar) for _ in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return resultados
