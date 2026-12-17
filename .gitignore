@@ -16,3 +16,4 @@ __pycache__/
 # Ferramentas
 .pytest_cache/
 .ruff_cache/
+e2e-servidor.log

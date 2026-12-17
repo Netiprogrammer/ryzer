@@ -9,6 +9,7 @@ jobs:
   lint:
     name: Lint (ruff)
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -20,6 +21,7 @@ jobs:
   testes:
     name: Testes (SQLite + Postgres)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     services:
       postgres:
         image: postgres:16
@@ -45,9 +47,48 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - run: pytest -q
 
+  e2e:
+    name: Testes no navegador (Playwright)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      RYZER_E2E: "1"
+      TEST_POSTGRES_URL: postgresql://postgres:postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements-dev.txt "playwright==1.63.0"
+      - run: python -m playwright install --with-deps chromium
+      # Sobe o app de verdade (gunicorn, 2 workers, migrações, processador de
+      # prazos) num banco vazio e roda os fluxos clicando na tela.
+      - run: pytest tests/e2e -v
+      - name: Log do servidor (se falhar)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-servidor-log
+          path: e2e-servidor.log
+
   docker:
     name: Build da imagem Docker
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - run: docker build -t ryzer:ci .
