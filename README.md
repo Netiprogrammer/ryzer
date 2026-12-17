@@ -28,6 +28,9 @@ até ele confirmar que recebeu o produto. Só então o pagamento é liberado ao 
 | Pix abandonado prendendo estoque; comprador que some | **Prazos** (Pix expira, liberação automática) aplicados em segundo plano com `SKIP LOCKED` |
 | Comprador que não recebeu / vendedor que não pode entregar | **Disputa**, **estorno** e **mediação**, cada um com motivo e papel de quem agiu registrados |
 | Prazo exibido no fuso errado | Datas guardadas em **UTC** e enviadas com fuso; o navegador mostra na hora local |
+| Deploy quebrado recebendo tráfego | Migração falhada impede a subida (a versão anterior fica no ar); `/health` confere banco **e** versão da migração, com timeout |
+| Adivinhação de senha | Limite de tentativas por e-mail, com fila por e-mail no Postgres (testado com 60 tentativas simultâneas) e tempo constante para e-mail inexistente ([ADR 0006](docs/adr/0006-producao-confiavel.md)) |
+| Segredos vazando para o monitoramento | Sentry sem corpo de requisição nem variáveis locais; teste procura a senha e o token no que seria enviado |
 | Vazamento de dados | Vitrine pública sem comprador, código de liberação ou conteúdo comprado |
 
 ## Fluxo do escrow
@@ -75,7 +78,7 @@ flowchart LR
 ## Stack
 
 FastAPI · SQLAlchemy 2 · Alembic · PostgreSQL (Neon) · JWT + bcrypt · Jinja2 + JS ·
-Pytest · Ruff · Docker · GitHub Actions
+Pytest · Playwright · Ruff · Docker · GitHub Actions · Sentry
 
 ## Como rodar
 
@@ -135,8 +138,25 @@ Para rodar também os testes que exigem Postgres (migração real e compras simu
 TEST_POSTGRES_URL=postgresql://usuario:senha@localhost:5432/postgres pytest -q
 ```
 
-O CI roda lint, a suíte completa contra SQLite **e** Postgres, e o build da imagem Docker
-em todo pull request.
+### Testes no navegador
+
+`tests/e2e` sobe o app de verdade (gunicorn, Postgres, migrações, processador de prazos) e
+percorre os fluxos clicando na tela com Playwright: compra, liberação, cancelamento, disputa,
+reembolso, mediação, login bloqueado e prazo no fuso local. Qualquer erro de JavaScript na
+página reprova o teste.
+
+```bash
+pip install playwright && playwright install chromium
+RYZER_E2E=1 TEST_POSTGRES_URL=postgresql://usuario:senha@localhost:5432/postgres pytest tests/e2e -v
+```
+
+O CI roda em todo pull request:
+- lint;
+- a suíte completa contra SQLite **e** Postgres;
+- os testes no navegador;
+- o build da imagem Docker.
+
+Deploy, staging e monitoramento: veja [`docs/DEPLOY.md`](docs/DEPLOY.md).
 
 ## Principais rotas
 
@@ -163,10 +183,11 @@ Documentação completa e interativa em `/docs`.
 
 - [x] **Fase 1 — Fundação:** centavos, Alembic, anúncio × pedido, histórico, Docker, CI
 - [x] **Fase 2 — Escrow completo:** cancelamento, expiração do Pix, liberação automática, disputa, estorno e mediação
-- [ ] **Fase 3 — Webhook de pagamento:** gateway simulado com assinatura HMAC, idempotência e padrão outbox
-- [ ] **Fase 4 — Eventos:** Redis Streams com consumidores independentes ([ADR 0004](docs/adr/0004-fila-com-redis-streams.md))
-- [ ] **Fase 5 — Gamificação de vendedores:** metas, pontos e ranking em tempo real
-- [ ] **Fase 6 — Prova de carga:** k6 com os números publicados aqui
+- [x] **Fase 3 — Produção confiável:** health check real, Sentry, limite de login, testes no navegador no CI, guia de deploy e staging
+- [ ] **Fase 4 — Pagamento real em sandbox:** webhook assinado, idempotência e padrão outbox
+- [ ] **Fase 5 — Eventos e notificações:** Redis Streams ([ADR 0004](docs/adr/0004-fila-com-redis-streams.md)), e-mails, verificação de e-mail e recuperação de senha
+- [ ] **Fase 6 — Gamificação de vendedores:** metas, pontos, avaliações e ranking em tempo real
+- [ ] **Fase 7 — Prova de carga:** k6 com os números publicados aqui
 
 ## Decisões de arquitetura
 
